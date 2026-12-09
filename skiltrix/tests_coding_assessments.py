@@ -922,4 +922,69 @@ def posts_collection(request):
         self.assertIn("core/urls.py", res.data["locked_files"])
         self.assertNotIn("orders/views.py", res.data["locked_files"])
 
+    def test_bulk_upload_zip_creates_multiple_skiltrix_questions(self):
+        import io
+        import zipfile
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        assessment = CodingAssessment.objects.create(
+            assessment_id=f"asmt_bulk_{uuid.uuid4().hex[:6]}",
+            title="Bulk Django Assessment",
+            slug=f"bulk-django-{uuid.uuid4().hex[:6]}",
+            assessment_type="coding",
+            description="Bulk upload test",
+        )
+
+        def make_zip(title: str, app_name: str) -> SimpleUploadedFile:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr(f"{app_name}/README.md", f"# {title}\nFix the view bug.\n")
+                zf.writestr(f"{app_name}/manage.py", "#!/usr/bin/env python\n")
+                zf.writestr(f"{app_name}/core/settings.py", "SECRET_KEY='x'\n")
+                zf.writestr(f"{app_name}/core/urls.py", "urlpatterns = []\n")
+                zf.writestr(f"{app_name}/{app_name}/views.py", "def index(req): pass\n")
+                zf.writestr(f"{app_name}/{app_name}/tests.py", "class T:\n    def test_ok(self): pass\n")
+                zf.writestr(f"{app_name}/{app_name}/tests_hidden.py", "class H:\n    def test_h(self): pass\n")
+            return SimpleUploadedFile(f"{app_name}.zip", buf.getvalue(), content_type="application/zip")
+
+        z1 = make_zip("Orders API Bug", "orders_app")
+        z2 = make_zip("Payments Webhook Bug", "payments_app")
+
+        admin_user = AllUsers.objects.create(
+            user_id="usr_bulk_zip_admin",
+            username="bulk_zip_admin",
+            email="bulk_zip_admin@skiltrix.com",
+            name="Bulk Zip Admin",
+            user_type="admin",
+            platform="web",
+            platform_name="skiltrix",
+            type="admin",
+            ip="127.0.0.1",
+        )
+        self.client.force_authenticate(user=admin_user)
+        res = self.client.post(
+            "/apps/skiltrix/api/assessments/coding/admin/problems/bulk-upload-zip/",
+            {
+                "files": [z1, z2],
+                "question_type": "django_debug",
+                "difficulty": "Hard",
+                "points": "150",
+                "assessment_id": assessment.assessment_id,
+            },
+            format="multipart",
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res.data["created_count"], 2)
+        self.assertEqual(res.data["error_count"], 0)
+        self.assertEqual(res.data["assessment_id"], assessment.assessment_id)
+
+        titles = [p["title"] for p in res.data["problems"]]
+        self.assertEqual(titles, ["Orders API Bug", "Payments Webhook Bug"])
+        for p in res.data["problems"]:
+            self.assertEqual(p["question_type"], "django_debug")
+            self.assertEqual(p["difficulty"], "Hard")
+            self.assertEqual(p["points"], 150)
+
+        self.assertEqual(assessment.questions.count(), 2)
+
 

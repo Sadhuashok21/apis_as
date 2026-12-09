@@ -6,6 +6,7 @@ import csv
 from datetime import timedelta
 import io
 import json
+import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1597,6 +1598,155 @@ def admin_parse_django_archive(request):
     except ValueError as exc:
         return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
     return Response(parsed)
+
+
+def _derive_problem_title_from_zip(filename: str, readme_text: str) -> str:
+    for line in (readme_text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                return heading[:250]
+    base = re.sub(r"\.zip$", "", (filename or "").split("/")[-1].split("\\")[-1], flags=re.IGNORECASE)
+    cleaned = re.sub(r"[-_]+", " ", base).strip()
+    return (cleaned[:1].upper() + cleaned[1:] if cleaned else "Imported Coding Problem")[:250]
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated, IsAdminUser])
+def admin_bulk_upload_problem_zips(request):
+    """Upload one or more .zip files (plus optional README.md) and create SkilTrix CodingProblems."""
+    files = request.FILES.getlist("files") or request.FILES.getlist("file") or request.FILES.getlist("archives")
+    if not files:
+        return Response(
+            {"detail": "Please upload at least one .zip file in 'files'."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    valid_types = {choice[0] for choice in CodingProblems.QUESTION_TYPES}
+    question_type = (request.data.get("question_type") or "django_debug").strip()
+    if question_type not in valid_types:
+        return Response(
+            {"detail": f"Invalid question_type '{question_type}'. Valid choices: {sorted(valid_types)}"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    valid_difficulties = {choice[0] for choice in CodingProblems.DIFFICULTY_CHOICES}
+    difficulty = (request.data.get("difficulty") or "Medium").strip()
+    if difficulty not in valid_difficulties:
+        difficulty = "Medium"
+
+    default_category_map = {
+        "django_debug": "Backend Debugging",
+        "debugging": "Backend Debugging",
+        "algorithmic": "DSA",
+        "sql": "SQL",
+    }
+    category = (request.data.get("category") or default_category_map.get(question_type, "Backend Debugging")).strip()[:80]
+
+    try:
+        points = max(1, int(request.data.get("points") or 100))
+    except (TypeError, ValueError):
+        points = 100
+
+    try:
+        time_limit_seconds = float(request.data.get("time_limit_seconds") or (15.0 if question_type == "django_debug" else 3.0))
+    except (TypeError, ValueError):
+        time_limit_seconds = 15.0 if question_type == "django_debug" else 3.0
+
+    try:
+        memory_limit_mb = int(request.data.get("memory_limit_mb") or (256 if question_type == "django_debug" else 128))
+    except (TypeError, ValueError):
+        memory_limit_mb = 256 if question_type == "django_debug" else 128
+
+    shared_readme_file = request.FILES.get("readme")
+    shared_readme = ""
+    if shared_readme_file is not None:
+        try:
+            shared_readme = shared_readme_file.read().decode("utf-8", errors="replace")
+        except Exception:
+            shared_readme = ""
+
+    assessment_id = (request.data.get("assessment_id") or "").strip()
+    target_assessment = None
+    next_order = 1
+    if assessment_id:
+        target_assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+        max_order = AssessmentQuestion.objects.filter(assessment=target_assessment).aggregate(
+            m=Max("order")
+        ).get("m") or 0
+        next_order = max_order + 1
+
+    if question_type == "django_debug":
+        supported_languages = ["django"]
+    elif question_type == "sql":
+        supported_languages = ["sql"]
+    else:
+        supported_languages = ["python", "java", "c", "cpp", "javascript"]
+
+    created_problems: List[CodingProblems] = []
+    errors: List[Dict[str, str]] = []
+
+    for uploaded in files:
+        fname = getattr(uploaded, "name", "archive.zip")
+        if uploaded.size > 12 * 1024 * 1024:
+            errors.append({"file": fname, "error": "Archive exceeds 12 MB limit."})
+            continue
+        try:
+            parsed = parse_django_archive_bytes(uploaded.read())
+        except ValueError as exc:
+            errors.append({"file": fname, "error": str(exc)})
+            continue
+
+        project_files = parsed.get("project_files") or {}
+        hidden_test_files = parsed.get("hidden_test_files") or {}
+        readme_text = (parsed.get("readme") or shared_readme or "").strip()
+        title = _derive_problem_title_from_zip(fname, readme_text)
+        description = readme_text or f"Uploaded from `{fname}` ({len(project_files)} files)."
+
+        with transaction.atomic():
+            problem = CodingProblems.objects.create(
+                problem_id=f"prob_{uuid.uuid4().hex[:10]}",
+                title=title,
+                slug=f"{slugify(title)[:180] or 'problem'}-{uuid.uuid4().hex[:6]}",
+                difficulty=difficulty,
+                question_type=question_type,
+                category=category,
+                points=points,
+                description=description,
+                time_limit_seconds=time_limit_seconds,
+                memory_limit_mb=memory_limit_mb,
+                supported_languages=supported_languages,
+                starter_python=DEFAULT_STARTER_CODES["python"],
+                starter_java=DEFAULT_STARTER_CODES["java"],
+                starter_c=DEFAULT_STARTER_CODES["c"],
+                starter_cpp=DEFAULT_STARTER_CODES["cpp"],
+                starter_javascript=DEFAULT_STARTER_CODES["javascript"],
+                project_files=project_files,
+                hidden_test_files=hidden_test_files,
+                is_active=True,
+            )
+            if target_assessment is not None:
+                AssessmentQuestion.objects.create(
+                    item_id=f"aq_{uuid.uuid4().hex[:10]}",
+                    assessment=target_assessment,
+                    problem=problem,
+                    order=next_order,
+                    marks=points,
+                )
+                next_order += 1
+            created_problems.append(problem)
+
+    return Response(
+        {
+            "created_count": len(created_problems),
+            "error_count": len(errors),
+            "assessment_id": target_assessment.assessment_id if target_assessment else None,
+            "problems": CodingProblemAdminSerializer(created_problems, many=True).data,
+            "errors": errors,
+        },
+        status=status.HTTP_201_CREATED if created_problems else status.HTTP_400_BAD_REQUEST,
+    )
 
 
 @api_view(["GET", "POST"])

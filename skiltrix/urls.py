@@ -111,6 +111,8 @@ urlpatterns = [
     path('api/actions/admin-assessment-monitoring/', views.admin_assessment_monitoring, name="admin-assessment-monitoring"),
     path('api/actions/company-preparation-stats/', views.company_preparation_stats, name="company-preparation-stats"),
     path('api/problems/<str:problem_id>/explanation/', views.get_problem_explanation, name="problem-explanation"),
+    path('api/problems/<str:problem_id>/codelab-workspace/', views.practice_problem_codelab_workspace, name="practice-problem-codelab-workspace"),
+    path('api/problems/<str:problem_id>/codelab-reset/', views.practice_problem_codelab_reset, name="practice-problem-codelab-reset"),
 
     # CodeLab Specific Endpoints
     path('api/codelab/projects/<str:project_id>/files/', codelab_views.ProjectFileViewSet.as_view({'get': 'list'}), name="codelab-files-list"),

@@ -14,6 +14,11 @@ urlpatterns = [
         name="admin-parse-django-archive",
     ),
     path(
+        "admin/problems/bulk-upload-zip/",
+        cav.admin_bulk_upload_problem_zips,
+        name="admin-bulk-upload-problem-zips",
+    ),
+    path(
         "admin/problems/<str:problem_id>/",
         cav.admin_coding_problem_detail,
         name="admin-coding-problem-detail",

@@ -1,0 +1,133 @@
+{
+  "page": 71,
+  "trains": [
+    {
+      "train_number": "15484",
+      "train_name": "Delhi Alipurduar Jn. Sikkim Mahananda Express",
+      "classes": ["2A", "3A", "SL", "II", "P"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": "08:05"
+    },
+    {
+      "train_number": "12312",
+      "train_name": "Kalka Howrah Netaji Express",
+      "classes": ["1A", "2A", "3A", "SL", "II", "P"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": "06:45"
+    },
+    {
+      "train_number": "12324",
+      "train_name": "Barmer Howrah Express",
+      "classes": ["2A", "3A", "SL", "II"],
+      "departure_days": ["Wednesday", "Saturday"],
+      "destination": "Howrah",
+      "destination_arrival": "05:45"
+    },
+    {
+      "train_number": "12392",
+      "train_name": "New Delhi Rajgir Shramjeevi Express",
+      "classes": ["1A", "2A", "3A", "SL", "II", "P"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "12398",
+      "train_name": "New Delhi Gaya Mahabodhi Express",
+      "classes": ["2A", "3A", "SL", "II", "P"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "12506",
+      "train_name": "Anand Vihar (T) Kamakhya North East Express",
+      "classes": ["2A", "3A", "SL", "II", "P"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "12368",
+      "train_name": "Anand Vihar (T) Bhagalpur Vikramshila Express",
+      "classes": ["1A", "2A", "3A", "SL", "II", "P"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "13258",
+      "train_name": "Anand Vihar (T) Danapur Jan Sadharan Express",
+      "classes": ["II"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "22410",
+      "train_name": "Anand Vihar (T) Gaya Garib Rath Express",
+      "classes": ["3A"],
+      "departure_days": ["Saturday"],
+      "destination": "Howrah",
+      "destination_arrival": "07:35"
+    },
+    {
+      "train_number": "12444",
+      "train_name": "Anand Vihar (T) Haldia Express",
+      "classes": ["3A", "SL", "II"],
+      "departure_days": ["Tuesday"],
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "12334",
+      "train_name": "Prayag Raj Rambagh Howrah Vibhuti Express",
+      "classes": ["2A", "3A", "SL", "II"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "12404",
+      "train_name": "Lalgarh Prayagraj Express",
+      "classes": ["1A", "2A", "3A", "SL", "II"],
+      "departure_days": ["Tuesday", "Wednesday", "Friday", "Sunday"],
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "20404",
+      "train_name": "Lalgarh Prayagraj Express",
+      "classes": ["1A", "2A", "3A", "SL", "II"],
+      "departure_days": ["Monday", "Thursday", "Saturday"],
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "13128",
+      "train_name": "Ara Kolkata Garib Rath Express",
+      "classes": ["3A"],
+      "departure_days": ["Sunday", "Wednesday", "Friday"],
+      "destination": "Kolkata",
+      "destination_arrival": "05:30"
+    },
+    {
+      "train_number": "22362",
+      "train_name": "New Delhi Rajendranagar Amrit Bharat",
+      "classes": ["SL", "II", "P"],
+      "departure_days": "Daily",
+      "destination": "Howrah",
+      "destination_arrival": null
+    },
+    {
+      "train_number": "13698",
+      "train_name": "Delhi Gaya Amrit Bharat",
+      "classes": ["SL", "II", "P"],
+      "departure_days": ["Monday", "Friday"],
+      "destination": "Howrah",
+      "destination_arrival": null
+    }
+  ]
+}

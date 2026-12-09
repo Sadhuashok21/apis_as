@@ -4,7 +4,7 @@ from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.db import connection, models
-from django.db.models import Count, Q, Sum
+from django.db.models import Case, Count, IntegerField, Q, Sum, Value, When
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 from sfs.models import AllUsers, BP, BpCat, BPCategories, TotalActivity, AllErrors, BPImages
@@ -482,6 +482,7 @@ def admin_blueprints(request, bp_id=None):
                         "fviews": bp.fviews,
                         "fshare": bp.fshare,
                         "sfs_link": bp.sfs_link,
+                        "position": bp.position,
                         "status": bp.status or "approved",
                         "user": {
                             "name": bp.user.name if bp.user else "Space Flight Simulator",
@@ -498,7 +499,13 @@ def admin_blueprints(request, bp_id=None):
             limit = int(request.GET.get("limit", 20))
             offset = (page - 1) * limit
 
-            queryset = BP.objects.all().order_by('-id')
+            queryset = BP.objects.all().annotate(
+                _pos_unset=Case(
+                    When(position__gt=0, then=Value(0)),
+                    default=Value(1),
+                    output_field=IntegerField(),
+                )
+            ).order_by('_pos_unset', 'position', '-id')
 
             if bp_type and bp_type != "all":
                 queryset = queryset.filter(type=bp_type)
@@ -535,6 +542,7 @@ def admin_blueprints(request, bp_id=None):
                     "fviews": bp.fviews,
                     "fshare": bp.fshare,
                     "sfs_link": bp.sfs_link,
+                    "position": bp.position,
                     "status": bp.status or "approved",
                     "user": {
                         "name": bp.user.name if bp.user else "Space Flight Simulator",
@@ -581,6 +589,8 @@ def admin_blueprints(request, bp_id=None):
                 bp.type = body["type"]
             if "sfs_link" in body:
                 bp.sfs_link = body["sfs_link"]
+            if "position" in body:
+                bp.position = max(0, int(body["position"] or 0))
 
             bp.save()
             return JsonResponse({"status": True, "message": "Blueprint updated successfully"})
