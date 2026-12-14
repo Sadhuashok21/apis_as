@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Avg, Count, Max, Q
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -68,6 +68,19 @@ from .models import (
 
 TERMINAL_ATTEMPT_STATUSES = ("completed", "timed_out", "disqualified")
 ACTIVE_ATTEMPT_STATUS = "in_progress"
+
+
+def _get_assessment_or_404(identifier: str) -> CodingAssessment:
+    """Resolve CodingAssessment by exact assessment_id or SEO title slug."""
+    obj = CodingAssessment.objects.filter(assessment_id=identifier).first()
+    if obj:
+        return obj
+    target_slug = (identifier or "").strip().lower()
+    if target_slug:
+        for candidate in CodingAssessment.objects.all():
+            if slugify(candidate.title or "") == target_slug:
+                return candidate
+    raise Http404("Coding assessment not found")
 
 
 class AssessmentRunRateThrottle(UserRateThrottle):
@@ -856,7 +869,7 @@ def coding_assessment_list(request):
 def coding_assessment_detail(request, assessment_id: str):
     """Return assessment overview, instructions, and candidate-safe problem previews."""
     user: AllUsers = request.user
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     allowed, reason, eff_start, eff_end = _check_student_access(assessment, user)
     if not allowed:
         return Response({"detail": reason}, status=status.HTTP_403_FORBIDDEN)
@@ -890,7 +903,7 @@ def coding_assessment_detail(request, assessment_id: str):
 def coding_assessment_start(request, assessment_id: str):
     """Start or resume an assessment attempt after validating schedule and assignment."""
     user: AllUsers = request.user
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     allowed, reason, eff_start, eff_end = _check_student_access(assessment, user)
     if not allowed:
         return Response({"detail": reason}, status=status.HTTP_403_FORBIDDEN)
@@ -1047,7 +1060,7 @@ def _resolve_active_attempt(
 @throttle_classes([AssessmentRunRateThrottle])
 def coding_assessment_run(request, assessment_id: str):
     """Run candidate code against custom stdin OR non-hidden sample test cases."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     allowed, reason, _, _ = _check_student_access(assessment, request.user)
     if not allowed:
         return Response({"detail": reason}, status=status.HTTP_403_FORBIDDEN)
@@ -1118,7 +1131,7 @@ def coding_assessment_run(request, assessment_id: str):
 @permission_classes([IsAuthenticated])
 def coding_assessment_codelab_reset(request, assessment_id: str):
     """Reset the provisioned CodeLab workspace for a django_debug item back to starter files."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     allowed, reason, _, _ = _check_student_access(assessment, request.user)
     if not allowed:
         return Response({"detail": reason}, status=status.HTTP_403_FORBIDDEN)
@@ -1170,7 +1183,7 @@ def coding_assessment_codelab_reset(request, assessment_id: str):
 @throttle_classes([AssessmentSubmitRateThrottle])
 def coding_assessment_submit_problem(request, assessment_id: str):
     """Judge candidate code for one problem against all hidden + public test cases."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     allowed, reason, _, _ = _check_student_access(assessment, request.user)
     if not allowed:
         return Response({"detail": reason}, status=status.HTTP_403_FORBIDDEN)
@@ -1268,7 +1281,7 @@ def coding_assessment_submit_problem(request, assessment_id: str):
 @permission_classes([IsAuthenticated])
 def coding_assessment_autosave(request, assessment_id: str):
     """Persist code drafts, selected MCQ answers, and 5-state question statuses."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     attempt, err_resp = _resolve_active_attempt(request, assessment)
     if err_resp is not None:
         return err_resp
@@ -1341,7 +1354,7 @@ def coding_assessment_autosave(request, assessment_id: str):
 @throttle_classes([AssessmentSubmitRateThrottle])
 def coding_assessment_submit(request, assessment_id: str):
     """Finalize and grade the complete assessment (supports manual & timer auto-submit)."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     attempt_id = request.data.get("attempt_id")
     if attempt_id:
         attempt = get_object_or_404(
@@ -1388,7 +1401,7 @@ def coding_assessment_submit(request, assessment_id: str):
 @permission_classes([IsAuthenticated])
 def coding_assessment_result(request, assessment_id: str):
     """Retrieve complete analytics for the authenticated student's completed attempt."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     attempt_id = request.query_params.get("attempt_id")
     if attempt_id:
         attempt = get_object_or_404(
@@ -1463,7 +1476,7 @@ def coding_submissions_list(request):
 @permission_classes([IsAuthenticated])
 def coding_assessment_event(request, assessment_id: str):
     """Record authenticated proctoring & integrity telemetry strictly for the owner attempt."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     attempt, err_resp = _resolve_active_attempt(request, assessment)
     if err_resp is not None:
         return err_resp
@@ -1671,7 +1684,7 @@ def admin_bulk_upload_problem_zips(request):
     target_assessment = None
     next_order = 1
     if assessment_id:
-        target_assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+        target_assessment = _get_assessment_or_404(assessment_id)
         max_order = AssessmentQuestion.objects.filter(assessment=target_assessment).aggregate(
             m=Max("order")
         ).get("m") or 0
@@ -2005,7 +2018,7 @@ def admin_coding_assessments(request):
 @api_view(["GET", "PATCH", "DELETE"])
 @permission_classes([IsAuthenticated, IsAdminUser])
 def admin_coding_assessment_detail(request, assessment_id: str):
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     if request.method == "GET":
         data = CodingAssessmentSummarySerializer(assessment).data
         data["questions"] = _serialize_candidate_questions(assessment)
@@ -2066,7 +2079,7 @@ def admin_batch_detail(request, batch_id: str):
 @api_view(["GET", "POST"])
 @permission_classes([IsAuthenticated, IsAdminUser])
 def admin_assessment_assignments(request, assessment_id: str):
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     if request.method == "GET":
         rows = (
             AssessmentAssignment.objects.filter(assessment=assessment)
@@ -2136,7 +2149,7 @@ def admin_assessment_assignments(request, assessment_id: str):
 @api_view(["DELETE"])
 @permission_classes([IsAuthenticated, IsAdminUser])
 def admin_assessment_assignment_detail(request, assessment_id: str, assignment_id: str):
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     obj = get_object_or_404(
         AssessmentAssignment, assessment=assessment, assignment_id=assignment_id
     )
@@ -2328,7 +2341,7 @@ def _build_admin_attempt_payload(
 @permission_classes([IsAuthenticated, IsAdminUser])
 def admin_assessment_analytics(request, assessment_id: str):
     """Aggregate student-wise scoreboard, submissions, and problem-wise success rates."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     attempts = list(
         AssessmentAttempt.objects.filter(assessment=assessment)
         .select_related("user", "assessment")
@@ -2418,7 +2431,7 @@ def admin_assessment_analytics(request, assessment_id: str):
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, IsAdminUser])
 def admin_assessment_release_results(request, assessment_id: str):
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     updated = AssessmentAttempt.objects.filter(
         assessment=assessment, status__in=TERMINAL_ATTEMPT_STATUSES
     ).update(results_released=True)
@@ -2432,7 +2445,7 @@ def admin_assessment_release_results(request, assessment_id: str):
 @permission_classes([IsAuthenticated, IsAdminUser])
 def admin_assessment_export(request, assessment_id: str):
     """Export assessment results cleanly as downloadable CSV or JSON."""
-    assessment = get_object_or_404(CodingAssessment, assessment_id=assessment_id)
+    assessment = _get_assessment_or_404(assessment_id)
     attempts = (
         AssessmentAttempt.objects.filter(assessment=assessment)
         .select_related("user")

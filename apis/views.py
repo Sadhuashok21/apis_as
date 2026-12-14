@@ -25,8 +25,8 @@ def index(request):
         return redirect("http://localhost:8443/")
     return HttpResponse("You don't have access to this page. Please contact support for more information.")
 
-@csrf_exempt
-def insert_sfs_app(request):
+def _extract_telemetry_params(request):
+    """Collect telemetry fields from JSON body, POST form data, or GET query params."""
     params = {}
     if request.method == "POST":
         try:
@@ -39,25 +39,33 @@ def insert_sfs_app(request):
     for k, v in request.GET.items():
         if k not in params:
             params[k] = v
+    return params
 
+
+def _resolve_telemetry_user_id(request, params):
+    """Resolve user_id from explicit payload or authenticated request user."""
+    user_id = params.get("user_id")
+    if not user_id and getattr(request, 'user', None) and hasattr(request.user, 'user_id'):
+        user_id = request.user.user_id
+    return str(user_id).strip() if user_id else None
+
+
+@csrf_exempt
+def insert_sfs_app(request):
+    params = _extract_telemetry_params(request)
     activity_id = params.get("activity_id") or params.get("action") or "page_view"
-    user_id = params.get("user_id") or (request.user.user_id if getattr(request, 'user', None) and hasattr(request.user, 'user_id') else None)
+    user_id = _resolve_telemetry_user_id(request, params)
     utm_source = params.get("utm_source") or None
     utm_medium = params.get("utm_medium") or None
     utm_campaign = params.get("utm_campaign") or None
     platform = params.get("platform") or "web"
     platform_name = params.get("platform_name") or "sfs_blueprints"
-    version = params.get("version") or sfs_app_version
-
-    data = {
-        "status": True,
-        "message": "success"
-    }
+    req_version = params.get("version") or sfs_app_version
 
     try:
         insertions.insert_activity(
             random.get_client_ip(request),
-            str(version)[:15],
+            str(req_version)[:15],
             str(activity_id)[:50],
             str(platform)[:10],
             str(platform_name)[:50],
@@ -66,28 +74,51 @@ def insert_sfs_app(request):
             utm_medium=str(utm_medium)[:100] if utm_medium else None,
             utm_campaign=str(utm_campaign)[:100] if utm_campaign else None,
         )
-        return JsonResponse(data, safe=False)
+        return JsonResponse({"status": True, "message": "success"}, safe=False)
     except Exception as e:
         print("Activity insertion error:", e)
         return JsonResponse({"status": False, "message": str(e)}, status=200, safe=False)
 
+
+@csrf_exempt
 def error_sfs_app(request):
-    activity_id = request.GET.get("activity_id", "")
-    msg = request.GET.get('msg', '')
-    data = {
-        "status" : True,
-        "message": "success"
-    }   
+    params = _extract_telemetry_params(request)
+    activity = params.get("activity") or params.get("activity_id") or params.get("path") or params.get("route") or ""
+    msg = params.get("error_msg") or params.get("msg") or params.get("message") or ""
+    user_id = _resolve_telemetry_user_id(request, params)
+    utm_source = params.get("utm_source") or None
+    utm_medium = params.get("utm_medium") or None
+    utm_campaign = params.get("utm_campaign") or None
+    platform = params.get("platform") or "web"
+    platform_name = params.get("platform_name") or "sfs_blueprints"
+    req_version = params.get("version") or sfs_app_version
 
-    if activity_id and msg:
+    try:
+        error_code = int(params.get("error_code") or params.get("status_code") or 500)
+    except (TypeError, ValueError):
+        error_code = 500
 
-        insertions.insert_error(random.get_client_ip(request), request.GET.get('user_id', None), sfs_app_version, msg, activity_id)
-        return JsonResponse(data, safe=False)
-    
-    else:
-        
-        data.update({"message": "failed"})
-        return JsonResponse(data, safe=False)
+    if activity or msg:
+        try:
+            insertions.insert_error(
+                random.get_client_ip(request),
+                str(req_version)[:15],
+                str(msg or "Unknown frontend error"),
+                str(activity or "unknown"),
+                error_code,
+                str(platform)[:10],
+                str(platform_name)[:50],
+                user_id=user_id,
+                utm_source=str(utm_source)[:100] if utm_source else None,
+                utm_medium=str(utm_medium)[:100] if utm_medium else None,
+                utm_campaign=str(utm_campaign)[:100] if utm_campaign else None,
+            )
+            return JsonResponse({"status": True, "message": "success"}, safe=False)
+        except Exception as e:
+            print("Error insertion error:", e)
+            return JsonResponse({"status": False, "message": str(e)}, status=200, safe=False)
+
+    return JsonResponse({"status": False, "message": "failed"}, safe=False)
 
 
 def email_i(request):
@@ -699,11 +730,6 @@ def er_401(request, exception):
             insertions.insert_error(random.get_client_ip(request), version, error_msg, request.build_absolute_uri(), 401, "website", "sfs", request.user.user_id)
         else:
             insertions.insert_error(random.get_client_ip(request), version, error_msg, request.build_absolute_uri(), 401, "website", "sfs" )     
-
-
-
-
-        insertions.insert_error(random.get_client_ip(request), request.session.get('user_id', 'anonymous'), version, error_msg, request.path)
         
     except Exception as e:
         # Log to console or ignore — don’t break the 404 page
