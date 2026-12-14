@@ -1,10 +1,10 @@
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.db import connection, models
-from django.db.models import Count, Q, Sum
+from django.db.models import Case, Count, IntegerField, Q, Sum, Value, When
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 from sfs.models import AllUsers, BP, BpCat, BPCategories, TotalActivity, AllErrors, BPImages
@@ -93,18 +93,20 @@ def get_admin_analytics(request):
             status=400,
         )
 
-    activity_counts = {
-        row["day"]: row["total"]
-        for row in TotalActivity.objects.filter(
-            time__date__range=(start_date, end_date)
-        ).annotate(day=TruncDate("time")).values("day").annotate(total=Count("id"))
-    }
-    error_counts = {
-        row["day"]: row["total"]
-        for row in AllErrors.objects.filter(
-            time__date__range=(start_date, end_date)
-        ).annotate(day=TruncDate("time")).values("day").annotate(total=Count("id"))
-    }
+    start_dt = timezone.make_aware(datetime.combine(start_date, time.min))
+    end_dt = timezone.make_aware(datetime.combine(end_date + timedelta(days=1), time.min))
+
+    activity_counts = {}
+    for dt in TotalActivity.objects.filter(time__gte=start_dt, time__lt=end_dt).values_list("time", flat=True):
+        if dt:
+            d_key = timezone.localtime(dt).date()
+            activity_counts[d_key] = activity_counts.get(d_key, 0) + 1
+
+    error_counts = {}
+    for dt in AllErrors.objects.filter(time__gte=start_dt, time__lt=end_dt).values_list("time", flat=True):
+        if dt:
+            d_key = timezone.localtime(dt).date()
+            error_counts[d_key] = error_counts.get(d_key, 0) + 1
 
     daily = []
     current_date = start_date
@@ -122,6 +124,144 @@ def get_admin_analytics(request):
         "end_date": end_date.isoformat(),
         "daily": daily,
     })
+
+
+def _extract_page_path(activity_id: str) -> str:
+    """Normalize activity_id (e.g. 'visit:/courses', 'utm:src:/path') into a clean page path."""
+    raw = (activity_id or "").strip()
+    if not raw:
+        return "/"
+    if raw.startswith("visit:"):
+        return raw[len("visit:"):] or "/"
+    if raw.startswith("utm:"):
+        parts = raw.split(":", 2)
+        if len(parts) == 3:
+            return parts[2] or "/"
+    if raw.startswith("/"):
+        return raw
+    return raw
+
+
+def get_skiltrix_activity_analytics(request):
+    """Aggregate SkilTrix page visits, unique visitors per page, daily timeline, and recent visit stream."""
+    try:
+        end_str = request.GET.get("end_date", "").strip()
+        start_str = request.GET.get("start_date", "").strip()
+        today = timezone.localdate()
+
+        try:
+            end_date = date.fromisoformat(end_str) if end_str else today
+        except ValueError:
+            end_date = today
+
+        try:
+            start_date = date.fromisoformat(start_str) if start_str else (end_date - timedelta(days=6))
+        except ValueError:
+            start_date = end_date - timedelta(days=6)
+
+        if start_date > end_date:
+            start_date, end_date = end_date, start_date
+        if (end_date - start_date).days > 90:
+            start_date = end_date - timedelta(days=90)
+
+        start_dt = timezone.make_aware(datetime.combine(start_date, time.min))
+        end_dt = timezone.make_aware(datetime.combine(end_date + timedelta(days=1), time.min))
+
+        base_qs = TotalActivity.objects.filter(
+            platform_name__iexact="skiltrix",
+            time__gte=start_dt,
+            time__lt=end_dt,
+        ).select_related("user")
+
+        # Build daily timeline & per-page visitor maps in one pass
+        day_buckets = {}
+        d = start_date
+        while d <= end_date:
+            key = d.strftime("%Y-%m-%d")
+            day_buckets[key] = {"visits": 0, "visitors": set()}
+            d += timedelta(days=1)
+
+        page_buckets = {}
+        all_visitors = set()
+        today_str = today.strftime("%Y-%m-%d")
+        visits_today = 0
+
+        for act in base_qs.order_by("-id"):
+            visitor_key = act.user_id if act.user_id else (act.ip or "unknown")
+            all_visitors.add(visitor_key)
+
+            day_key = timezone.localtime(act.time).strftime("%Y-%m-%d") if act.time else today_str
+            if day_key in day_buckets:
+                day_buckets[day_key]["visits"] += 1
+                day_buckets[day_key]["visitors"].add(visitor_key)
+            if day_key == today_str:
+                visits_today += 1
+
+            page_path = _extract_page_path(act.activity_id)
+            if page_path not in page_buckets:
+                page_buckets[page_path] = {
+                    "page": page_path,
+                    "visits": 0,
+                    "visitors": set(),
+                    "last_visited": timezone.localtime(act.time).strftime("%Y-%m-%d %H:%M:%S") if act.time else "",
+                }
+            page_buckets[page_path]["visits"] += 1
+            page_buckets[page_path]["visitors"].add(visitor_key)
+
+        daily_timeline = [
+            {
+                "date": day_key,
+                "visits": info["visits"],
+                "unique_users": len(info["visitors"]),
+            }
+            for day_key, info in sorted(day_buckets.items())
+        ]
+
+        top_pages = sorted(
+            [
+                {
+                    "page": info["page"],
+                    "visits": info["visits"],
+                    "unique_users": len(info["visitors"]),
+                    "last_visited": info["last_visited"],
+                }
+                for info in page_buckets.values()
+            ],
+            key=lambda x: (x["visits"], x["unique_users"]),
+            reverse=True,
+        )[:25]
+
+        recent_timeline = []
+        for act in TotalActivity.objects.filter(platform_name__iexact="skiltrix").select_related("user").order_by("-id")[:40]:
+            recent_timeline.append({
+                "id": act.id,
+                "page": _extract_page_path(act.activity_id),
+                "activity_id": act.activity_id,
+                "user": act.user.name if act.user else "Anonymous",
+                "user_id": act.user.user_id if act.user else None,
+                "ip": act.ip or "127.0.0.1",
+                "utm_source": act.utm_source or "",
+                "time": timezone.localtime(act.time).strftime("%Y-%m-%d %H:%M:%S") if act.time else "",
+            })
+
+        return JsonResponse({
+            "status": True,
+            "range": {
+                "start_date": start_date.strftime("%Y-%m-%d"),
+                "end_date": end_date.strftime("%Y-%m-%d"),
+            },
+            "summary": {
+                "total_visits": sum(info["visits"] for info in day_buckets.values()),
+                "unique_users": len(all_visitors),
+                "unique_pages": len(page_buckets),
+                "visits_today": visits_today,
+            },
+            "daily_timeline": daily_timeline,
+            "top_pages": top_pages,
+            "recent_timeline": recent_timeline,
+        })
+    except Exception as e:
+        return JsonResponse({"status": False, "error": str(e)}, status=500)
 
 
 @csrf_exempt
@@ -176,6 +316,11 @@ def admin_users(request, user_id=None):
                     queryset = queryset.filter(status=status)
 
             total_count = queryset.count()
+            status_counts = {
+                "approved": AllUsers.objects.filter(Q(status="approved") | Q(status="") | Q(status__isnull=True)).count(),
+                "pending": AllUsers.objects.filter(status="pending").count(),
+                "disapproved": AllUsers.objects.filter(status="disapproved").count(),
+            }
             users_page = list(queryset[offset:offset + limit])
 
             page_user_ids = [u.user_id for u in users_page if u.user_id]
@@ -220,6 +365,7 @@ def admin_users(request, user_id=None):
             return JsonResponse({
                 "status": True,
                 "total": total_count,
+                "status_counts": status_counts,
                 "page": page,
                 "limit": limit,
                 "users": users_list
@@ -302,18 +448,114 @@ def admin_users(request, user_id=None):
 
 
 @csrf_exempt
+def _format_error_log(err, include_time_dt=False):
+    code = err.error_code if (err.error_code and err.error_code != 200) else 500
+    item = {
+        "id": f"ERR-{err.id}",
+        "raw_id": err.id,
+        "time": err.time.strftime('%Y-%m-%d %H:%M:%S') if err.time else "",
+        "user": err.user.name if err.user else "System",
+        "user_id": err.user.user_id if err.user else "System",
+        "error_code": code,
+        "error_msg": err.error_msg,
+        "change": f"System Alert [{code}]: {err.error_msg[:120]}...",
+        "activity_id": err.activity or "SYSTEM_ERROR",
+        "platform": err.platform or "website",
+        "platform_name": err.platform_name or "sfs",
+        "ip": err.ip or "127.0.0.1",
+        "version": err.version or "1.0",
+        "status": "Failed" if code >= 400 else "Logged",
+    }
+    if include_time_dt:
+        item["time_dt"] = err.time
+    return item
+
+
+def _format_activity_log(act, include_time_dt=False):
+    act_name = act.activity_id or "Action"
+    item = {
+        "id": f"ACT-{act.id}",
+        "raw_id": act.id,
+        "time": act.time.strftime('%Y-%m-%d %H:%M:%S') if act.time else "",
+        "user": act.user.name if act.user else "Anonymous",
+        "user_id": act.user.user_id if act.user else "System",
+        "error_code": 200,
+        "error_msg": f"Action: {act_name}",
+        "change": f"Action '{act_name}' logged on {act.platform_name} ({act.platform})",
+        "activity_id": act_name,
+        "utm_source": getattr(act, "utm_source", None) or "",
+        "platform": act.platform or "website",
+        "platform_name": act.platform_name or "sfs",
+        "ip": act.ip or "127.0.0.1",
+        "version": act.version or "1.0",
+        "status": "Success",
+    }
+    if include_time_dt:
+        item["time_dt"] = act.time
+    return item
+
+
 def admin_logs(request):
-    """Retrieve system logs from AllErrors and TotalActivity with unified or filtered streams."""
+    """Retrieve system logs from AllErrors and TotalActivity with unified, status-code categorized, or filtered streams."""
     try:
         log_type = request.GET.get("type", "all")
         search = request.GET.get("search", "").strip()
+        code_param = request.GET.get("code", "").strip()
         page = int(request.GET.get("page", 1))
         limit = int(request.GET.get("limit", 50))
         offset = (page - 1) * limit
 
+        target_code = None
+        if code_param and code_param.lower() != "all":
+            try:
+                target_code = int(code_param)
+            except ValueError:
+                target_code = None
+
+        # Aggregate per-status-code counts across the full database
+        code_counts = {}
+        for row in AllErrors.objects.values('error_code').annotate(cnt=Count('id')):
+            raw_code = row['error_code']
+            norm_code = str(raw_code if (raw_code and raw_code != 200) else 500)
+            code_counts[norm_code] = code_counts.get(norm_code, 0) + row['cnt']
+        code_counts["200"] = TotalActivity.objects.count()
+
         logs_list = []
 
-        if log_type == "errors":
+        if target_code == 200:
+            if log_type == "errors":
+                total = 0
+            else:
+                query = TotalActivity.objects.all().order_by('-id')
+                if search:
+                    query = query.filter(
+                        Q(activity_id__icontains=search) |
+                        Q(platform_name__icontains=search) |
+                        Q(ip__icontains=search)
+                    )
+                total = query.count()
+                logs_list = [_format_activity_log(act) for act in query[offset:offset + limit]]
+
+        elif target_code is not None:
+            if log_type in ["total", "activity"]:
+                total = 0
+            else:
+                query = AllErrors.objects.all().order_by('-id')
+                if target_code == 500:
+                    query = query.filter(Q(error_code=500) | Q(error_code=200) | Q(error_code__isnull=True))
+                else:
+                    query = query.filter(error_code=target_code)
+                if search:
+                    query = query.filter(
+                        Q(error_msg__icontains=search) |
+                        Q(activity__icontains=search) |
+                        Q(platform_name__icontains=search) |
+                        Q(ip__icontains=search)
+                    )
+                total = query.count()
+                logs_list = [_format_error_log(err) for err in query[offset:offset + limit]]
+
+        elif log_type == "errors":
             query = AllErrors.objects.all().order_by('-id')
             if search:
                 query = query.filter(
@@ -323,24 +565,7 @@ def admin_logs(request):
                     Q(ip__icontains=search)
                 )
             total = query.count()
-            for err in query[offset:offset + limit]:
-                code = err.error_code if (err.error_code and err.error_code != 200) else 500
-                logs_list.append({
-                    "id": f"ERR-{err.id}",
-                    "raw_id": err.id,
-                    "time": err.time.strftime('%Y-%m-%d %H:%M:%S') if err.time else "",
-                    "user": err.user.name if err.user else "System",
-                    "user_id": err.user.user_id if err.user else "System",
-                    "error_code": code,
-                    "error_msg": err.error_msg,
-                    "change": f"System Alert [{code}]: {err.error_msg[:120]}...",
-                    "activity_id": err.activity or "SYSTEM_ERROR",
-                    "platform": err.platform or "website",
-                    "platform_name": err.platform_name or "sfs",
-                    "ip": err.ip or "127.0.0.1",
-                    "version": err.version or "1.0",
-                    "status": "Failed" if code >= 400 else "Logged"
-                })
+            logs_list = [_format_error_log(err) for err in query[offset:offset + limit]]
 
         elif log_type in ["total", "activity"]:
             query = TotalActivity.objects.all().order_by('-id')
@@ -351,72 +576,15 @@ def admin_logs(request):
                     Q(ip__icontains=search)
                 )
             total = query.count()
-            for act in query[offset:offset + limit]:
-                act_name = act.activity_id or "Action"
-                logs_list.append({
-                    "id": f"ACT-{act.id}",
-                    "raw_id": act.id,
-                    "time": act.time.strftime('%Y-%m-%d %H:%M:%S') if act.time else "",
-                    "user": act.user.name if act.user else "Anonymous",
-                    "user_id": act.user.user_id if act.user else "System",
-                    "error_code": 200,
-                    "error_msg": f"Action: {act_name}",
-                    "change": f"Action '{act_name}' logged on {act.platform_name} ({act.platform})",
-                    "activity_id": act_name,
-                    "utm_source": getattr(act, "utm_source", None) or "",
-                    "platform": act.platform or "website",
-                    "platform_name": act.platform_name or "sfs",
-                    "ip": act.ip or "127.0.0.1",
-                    "version": act.version or "1.0",
-                    "status": "Success"
-                })
+            logs_list = [_format_activity_log(act) for act in query[offset:offset + limit]]
 
         else:
             # "all": Combined stream of recent errors + activities
             err_query = AllErrors.objects.all().order_by('-id')[:limit]
             act_query = TotalActivity.objects.all().order_by('-id')[:limit]
 
-            combined = []
-            for err in err_query:
-                code = err.error_code if (err.error_code and err.error_code != 200) else 500
-                combined.append({
-                    "id": f"ERR-{err.id}",
-                    "raw_id": err.id,
-                    "time_dt": err.time,
-                    "time": err.time.strftime('%Y-%m-%d %H:%M:%S') if err.time else "",
-                    "user": err.user.name if err.user else "System",
-                    "user_id": err.user.user_id if err.user else "System",
-                    "error_code": code,
-                    "error_msg": err.error_msg,
-                    "change": f"System Alert [{code}]: {err.error_msg[:120]}...",
-                    "activity_id": err.activity or "SYSTEM_ERROR",
-                    "platform": err.platform or "website",
-                    "platform_name": err.platform_name or "sfs",
-                    "ip": err.ip or "127.0.0.1",
-                    "version": err.version or "1.0",
-                    "status": "Failed" if code >= 400 else "Logged"
-                })
-
-            for act in act_query:
-                act_name = act.activity_id or "Action"
-                combined.append({
-                    "id": f"ACT-{act.id}",
-                    "raw_id": act.id,
-                    "time_dt": act.time,
-                    "time": act.time.strftime('%Y-%m-%d %H:%M:%S') if act.time else "",
-                    "user": act.user.name if act.user else "Anonymous",
-                    "user_id": act.user.user_id if act.user else "System",
-                    "error_code": 200,
-                    "error_msg": f"Action: {act_name}",
-                    "change": f"Action '{act_name}' logged on {act.platform_name} ({act.platform})",
-                    "activity_id": act_name,
-                    "utm_source": getattr(act, "utm_source", None) or "",
-                    "platform": act.platform or "website",
-                    "platform_name": act.platform_name or "sfs",
-                    "ip": act.ip or "127.0.0.1",
-                    "version": act.version or "1.0",
-                    "status": "Success"
-                })
+            combined = [_format_error_log(err, include_time_dt=True) for err in err_query]
+            combined.extend(_format_activity_log(act, include_time_dt=True) for act in act_query)
 
             combined.sort(key=lambda x: str(x.get("time_dt") or x.get("time")), reverse=True)
             for item in combined:
@@ -439,6 +607,7 @@ def admin_logs(request):
             "total": total,
             "page": page,
             "limit": limit,
+            "code_counts": code_counts,
             "logs": logs_list
         })
     except Exception as e:
@@ -482,6 +651,7 @@ def admin_blueprints(request, bp_id=None):
                         "fviews": bp.fviews,
                         "fshare": bp.fshare,
                         "sfs_link": bp.sfs_link,
+                        "position": bp.position,
                         "status": bp.status or "approved",
                         "user": {
                             "name": bp.user.name if bp.user else "Space Flight Simulator",
@@ -498,7 +668,13 @@ def admin_blueprints(request, bp_id=None):
             limit = int(request.GET.get("limit", 20))
             offset = (page - 1) * limit
 
-            queryset = BP.objects.all().order_by('-id')
+            queryset = BP.objects.all().annotate(
+                _pos_unset=Case(
+                    When(position__gt=0, then=Value(0)),
+                    default=Value(1),
+                    output_field=IntegerField(),
+                )
+            ).order_by('_pos_unset', 'position', '-id')
 
             if bp_type and bp_type != "all":
                 queryset = queryset.filter(type=bp_type)
@@ -535,6 +711,7 @@ def admin_blueprints(request, bp_id=None):
                     "fviews": bp.fviews,
                     "fshare": bp.fshare,
                     "sfs_link": bp.sfs_link,
+                    "position": bp.position,
                     "status": bp.status or "approved",
                     "user": {
                         "name": bp.user.name if bp.user else "Space Flight Simulator",
@@ -581,6 +758,8 @@ def admin_blueprints(request, bp_id=None):
                 bp.type = body["type"]
             if "sfs_link" in body:
                 bp.sfs_link = body["sfs_link"]
+            if "position" in body:
+                bp.position = max(0, int(body["position"] or 0))
 
             bp.save()
             return JsonResponse({"status": True, "message": "Blueprint updated successfully"})
@@ -838,6 +1017,68 @@ def admin_database_tables(request):
             "database_name": connection.settings_dict.get("NAME", "as_main"),
             "tables_count": len(table_list),
             "tables": table_list
+        })
+    except Exception as e:
+        return JsonResponse({"status": False, "error": str(e)}, status=500)
+
+
+def admin_database_table_data(request, table_name):
+    """Safely browse columns and paginated rows of a live MySQL table."""
+    try:
+        page = max(1, int(request.GET.get("page", 1)))
+        limit = min(100, max(1, int(request.GET.get("limit", 25))))
+        search = request.GET.get("search", "").strip()
+        offset = (page - 1) * limit
+
+        with connection.cursor() as cursor:
+            cursor.execute("SHOW TABLES")
+            valid_tables = {row[0] for row in cursor.fetchall()}
+            if table_name not in valid_tables:
+                return JsonResponse({"status": False, "error": f"Table '{table_name}' not found"}, status=404)
+
+            cursor.execute(f"SHOW COLUMNS FROM `{table_name}`")
+            col_meta = cursor.fetchall()
+            columns = [c[0] for c in col_meta]
+
+            where_clause = ""
+            params = []
+            if search and columns:
+                likes = [f"CAST(`{col}` AS CHAR) LIKE %s" for col in columns[:12]]
+                where_clause = " WHERE " + " OR ".join(likes)
+                params = [f"%{search}%"] * len(likes)
+
+            cursor.execute(f"SELECT COUNT(*) FROM `{table_name}`{where_clause}", params)
+            total = cursor.fetchone()[0]
+
+            order_col = columns[0] if columns else None
+            order_sql = f" ORDER BY `{order_col}` DESC" if order_col else ""
+            cursor.execute(
+                f"SELECT * FROM `{table_name}`{where_clause}{order_sql} LIMIT %s OFFSET %s",
+                params + [limit, offset],
+            )
+            raw_rows = cursor.fetchall()
+
+        formatted_rows = []
+        for row in raw_rows:
+            row_dict = {}
+            for idx, col in enumerate(columns):
+                val = row[idx]
+                if val is None:
+                    row_dict[col] = None
+                elif isinstance(val, (int, float, bool)):
+                    row_dict[col] = val
+                else:
+                    row_dict[col] = str(val)
+            formatted_rows.append(row_dict)
+
+        return JsonResponse({
+            "status": True,
+            "table_name": table_name,
+            "columns": columns,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "rows": formatted_rows,
         })
     except Exception as e:
         return JsonResponse({"status": False, "error": str(e)}, status=500)

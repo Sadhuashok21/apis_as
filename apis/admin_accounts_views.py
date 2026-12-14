@@ -406,13 +406,13 @@ def admin_account_detail(request, user_id):
 
             # Update UserProfile preferences (role & privileges)
             profile, _ = UserProfile.objects.get_or_create(user=user)
-            prefs = profile.preferences or {}
+            prefs = dict(profile.preferences or {})
 
             if "role" in body:
                 prefs["admin_role"] = body["role"].strip()
 
             if "privileges" in body and isinstance(body["privileges"], dict):
-                current_privs = prefs.get("admin_privileges", {})
+                current_privs = dict(prefs.get("admin_privileges") or {})
                 for k in DEFAULT_PRIVILEGES:
                     if k in body["privileges"]:
                         current_privs[k] = bool(body["privileges"][k])

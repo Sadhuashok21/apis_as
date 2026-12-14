@@ -83,6 +83,7 @@ class BP(models.Model):
     status = models.CharField(max_length=12)
     ip = models.CharField(max_length=50)
     feature = models.BooleanField(default=0)
+    position = models.IntegerField(default=0)
     description = models.TextField()
     time = models.DateTimeField()
     user = models.ForeignKey(

@@ -34,15 +34,47 @@ def _json_body(request):
 # ==============================================================================
 
 @csrf_exempt
+def _get_linked_videos_payload(linked_course_id: str) -> list:
+    cid = (linked_course_id or "").strip()
+    if not cid:
+        return []
+    from .models import Videos
+    out = []
+    for v in Videos.objects.filter(course__course_id=cid, status="active").order_by("id"):
+        sec = getattr(v, "duration_seconds", 0) or 0
+        out.append({
+            "video_id": v.video_id,
+            "title": v.title,
+            "description": v.description or "",
+            "duration_seconds": sec,
+            "duration": f"{sec // 60}:{sec % 60:02d}" if sec > 0 else "Video",
+            "views": v.views or 0,
+            "likes": v.like or 0,
+            "image_url": get_st_image_url(v.image) if v.image else "",
+        })
+    return out
+
+
 def cms_courses_api(request):
     """
     GET: List all courses with page counts and status.
     POST: Create a new course metadata record.
     """
     if request.method == "GET":
-        courses = CmsCourse.objects.all().order_by("order", "title")
+        from .models import Courses, Videos
+        courses = list(CmsCourse.objects.all().order_by("order", "title"))
+        linked_ids = [c.linked_course_id for c in courses if getattr(c, "linked_course_id", "")]
+        linked_course_names = {}
+        linked_video_counts = {}
+        if linked_ids:
+            for vc in Courses.objects.filter(course_id__in=linked_ids):
+                linked_course_names[vc.course_id] = vc.name
+            for vid_cid in Videos.objects.filter(course__course_id__in=linked_ids, status="active").values_list("course__course_id", flat=True):
+                linked_video_counts[vid_cid] = linked_video_counts.get(vid_cid, 0) + 1
+
         data = []
         for c in courses:
+            lcid = getattr(c, "linked_course_id", "") or ""
             data.append({
                 "id": c.id,
                 "course_id": c.course_id,
@@ -53,6 +85,9 @@ def cms_courses_api(request):
                 "icon": c.icon,
                 "image": c.image,
                 "image_url": get_st_image_url(c.image) if c.image else "",
+                "linked_course_id": lcid,
+                "linked_course_name": linked_course_names.get(lcid, ""),
+                "videos_count": linked_video_counts.get(lcid, 0),
                 "status": c.status,
                 "order": c.order,
                 "pages_count": c.pages.count(),
@@ -84,6 +119,7 @@ def cms_courses_api(request):
             category=body.get("category", "languages"),
             icon=body.get("icon", "book-open"),
             image=(body.get("image") or "").strip(),
+            linked_course_id=(body.get("linked_course_id") or "").strip(),
             status=body.get("status", "published"),
             order=int(body.get("order", 0)),
         )
@@ -97,6 +133,7 @@ def cms_courses_api(request):
                 "slug": course.slug,
                 "image": course.image,
                 "image_url": get_st_image_url(course.image) if course.image else "",
+                "linked_course_id": course.linked_course_id,
                 "status": course.status,
             }
         })
@@ -126,6 +163,7 @@ def cms_course_detail_api(request, course_id):
                 "icon": course.icon,
                 "image": course.image,
                 "image_url": get_st_image_url(course.image) if course.image else "",
+                "linked_course_id": getattr(course, "linked_course_id", "") or "",
                 "status": course.status,
                 "order": course.order,
                 "created_at": course.created_at.isoformat(),
@@ -145,6 +183,8 @@ def cms_course_detail_api(request, course_id):
             course.icon = body["icon"]
         if "image" in body:
             course.image = (body["image"] or "").strip()
+        if "linked_course_id" in body:
+            course.linked_course_id = (body["linked_course_id"] or "").strip()
         if "status" in body:
             course.status = body["status"]
         if "order" in body:
@@ -159,6 +199,7 @@ def cms_course_detail_api(request, course_id):
                 "slug": course.slug,
                 "image": course.image,
                 "image_url": get_st_image_url(course.image) if course.image else "",
+                "linked_course_id": getattr(course, "linked_course_id", "") or "",
                 "status": course.status,
             }
         })
@@ -632,9 +673,11 @@ def cms_navigation_tree_api(request, course_id):
             return tree
 
         tree = build_tree(None)
+        linked_videos = _get_linked_videos_payload(getattr(course, "linked_course_id", "") or "")
         return JsonResponse({
             "status": True,
             "tree": tree,
+            "videos": linked_videos,
             "course": {
                 "title": course.title,
                 "slug": course.slug,
@@ -642,6 +685,8 @@ def cms_navigation_tree_api(request, course_id):
                 "category": course.category,
                 "image": course.image,
                 "image_url": get_st_image_url(course.image) if course.image else "",
+                "linked_course_id": getattr(course, "linked_course_id", "") or "",
+                "videos_count": len(linked_videos),
             },
         })
 

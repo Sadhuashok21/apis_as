@@ -21,6 +21,7 @@ class CmsCourse(models.Model):
     category = models.CharField(max_length=60, default="languages")
     icon = models.CharField(max_length=60, default="book-open")
     image = models.CharField(max_length=500, blank=True, default="")
+    linked_course_id = models.CharField(max_length=60, blank=True, default="", db_index=True, help_text="Optional Courses.course_id to combine Video lectures with CMS Theory pages")
     status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="published", db_index=True)
     order = models.IntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)

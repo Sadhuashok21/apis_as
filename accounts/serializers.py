@@ -10,6 +10,8 @@ class UserSerializer(serializers.ModelSerializer):
     phone_number = serializers.SerializerMethodField()
     bio = serializers.SerializerMethodField()
     email_verified = serializers.SerializerMethodField()
+    admin_role = serializers.SerializerMethodField()
+    admin_privileges = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -26,6 +28,8 @@ class UserSerializer(serializers.ModelSerializer):
             "phone_number",
             "bio",
             "email_verified",
+            "admin_role",
+            "admin_privileges",
         ]
         read_only_fields = ["user_id", "email", "username", "user_type", "status", "created_at"]
 
@@ -40,6 +44,34 @@ class UserSerializer(serializers.ModelSerializer):
     def get_email_verified(self, obj):
         profile = getattr(obj, "accounts_profile", None)
         return profile.email_verified if profile else False
+
+    def _get_admin_prefs(self, obj):
+        if (getattr(obj, "user_type", "") or "").lower() != "admin":
+            return None, {}
+        profile = getattr(obj, "accounts_profile", None)
+        if profile is None:
+            profile = UserProfile.objects.filter(user=obj).first()
+        prefs = (profile.preferences or {}) if profile else {}
+        return prefs.get("admin_role"), prefs
+
+    def get_admin_role(self, obj):
+        stored_role, _ = self._get_admin_prefs(obj)
+        if (getattr(obj, "user_type", "") or "").lower() != "admin":
+            return None
+        return stored_role or "Super Admin"
+
+    def get_admin_privileges(self, obj):
+        if (getattr(obj, "user_type", "") or "").lower() != "admin":
+            return {}
+        from apis.admin_accounts_views import DEFAULT_PRIVILEGES, ROLE_PRESETS
+        stored_role, prefs = self._get_admin_prefs(obj)
+        stored_privs = prefs.get("admin_privileges")
+        if isinstance(stored_privs, dict):
+            return {k: bool(stored_privs.get(k, False)) for k in DEFAULT_PRIVILEGES}
+        if stored_role and stored_role in ROLE_PRESETS:
+            preset = ROLE_PRESETS[stored_role]
+            return {k: bool(preset.get(k, False)) for k in DEFAULT_PRIVILEGES}
+        return dict(DEFAULT_PRIVILEGES)
 
 
 class SignupSerializer(serializers.Serializer):

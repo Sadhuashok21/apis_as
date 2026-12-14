@@ -1,13 +1,15 @@
+import json
 import uuid
 import hmac
 import hashlib
+from typing import Any, Dict, List, Optional, Tuple
 import requests
 from django.conf import settings
 from django.http import JsonResponse, Http404
 from django.middleware.csrf import get_token
 
 from django.views.decorators.csrf import ensure_csrf_cookie
-from django.shortcuts import render
+from django.shortcuts import get_object_or_404, render
 from django.contrib.auth import logout as auth_logout
 from django.utils import timezone
 from django.utils.text import slugify
@@ -884,12 +886,7 @@ def submit_code(request):
     problem_id = request.data.get("problem_id")
     language = request.data.get("language", "python")
     code = request.data.get("code", "")
-
-    if not all([problem_id, code]):
-        return Response(
-            {"status": False, "message": "problem_id and code are required"},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+    files_payload = request.data.get("files")
 
     user = _get_authenticated_user(request)
     problem = CodingProblems.objects.filter(problem_id=problem_id).first()
@@ -899,21 +896,44 @@ def submit_code(request):
     if not problem:
         return Response({"status": False, "message": "Problem not found"}, status=status.HTTP_404_NOT_FOUND)
 
-    # Evaluate test cases with real execution engine
-    from .codelab_evaluator import evaluate_test_cases
-    from .codelab_models import SubmissionResult
+    if problem.question_type == "django_debug":
+        from .django_assessment_runner import evaluate_django_project_problem
+        candidate_files = _collect_practice_django_files(user, problem, files_payload if isinstance(files_payload, dict) else None)
+        eval_result = evaluate_django_project_problem(
+            problem=problem,
+            candidate_files=candidate_files,
+            max_marks=problem.points,
+            include_hidden=True,
+        )
+        sub_status = eval_result.get("verdict", "Wrong Answer")
+        passed_tc = int(eval_result.get("passed", 0) or 0)
+        total_tc = int(eval_result.get("total", 0) or 0)
+        exec_time = float(eval_result.get("duration_ms", 0.0) or 0.0)
+        memory_used = 0.0
+        language = "django"
+        code = json.dumps(candidate_files)
+    else:
+        if not code:
+            return Response(
+                {"status": False, "message": "problem_id and code are required"},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+        # Evaluate test cases with real execution engine
+        from .codelab_evaluator import evaluate_test_cases
 
-    eval_result = evaluate_test_cases(
-        problem=problem,
-        language=language,
-        code=code,
-        is_sample_only=False,
-    )
-    sub_status = eval_result["verdict"]
-    passed_tc = eval_result["passed_count"]
-    total_tc = eval_result["total_count"]
-    exec_time = eval_result["total_duration_ms"]
-    memory_used = eval_result["max_memory_kb"]
+        eval_result = evaluate_test_cases(
+            problem=problem,
+            language=language,
+            code=code,
+            is_sample_only=False,
+        )
+        sub_status = eval_result["verdict"]
+        passed_tc = eval_result["passed_count"]
+        total_tc = eval_result["total_count"]
+        exec_time = eval_result["total_duration_ms"]
+        memory_used = eval_result["max_memory_kb"]
+
+    from .codelab_models import SubmissionResult
 
     submission_id = f"sub_{uuid.uuid4().hex[:12]}"
     submission = CodeSubmissions.objects.create(
@@ -931,12 +951,12 @@ def submit_code(request):
     )
 
     # Save detailed per-test-case results
-    for tr in eval_result["test_results"]:
+    for tr in (eval_result.get("test_results") or []):
         SubmissionResult.objects.create(
             result_id=f"res_{uuid.uuid4().hex[:12]}",
             submission_id=submission_id,
-            test_case_id=tr["test_case_id"],
-            verdict=tr["verdict"],
+            test_case_id=tr.get("test_case_id") or f"tc_{uuid.uuid4().hex[:8]}",
+            verdict=tr.get("verdict") or sub_status,
             execution_time_ms=tr.get("execution_time_ms", 0.0),
             memory_kb=tr.get("memory_kb", 0.0),
             actual_output=tr.get("actual_output", ""),
@@ -968,17 +988,27 @@ def submit_code(request):
         "status": True,
         "message": "Submission evaluated successfully",
         "submission": CodeSubmissionSerializer(submission).data,
+        "verdict": sub_status,
+        "passed": passed_tc,
+        "total": total_tc,
+        "score": eval_result.get("score", problem.points if sub_status == "Accepted" else 0),
+        "max_marks": problem.points,
+        "stdout": eval_result.get("stdout", ""),
+        "stderr": eval_result.get("stderr", ""),
+        "tests_output": eval_result.get("tests_output", ""),
+        "compile_error": eval_result.get("compile_error", ""),
+        "test_results": eval_result.get("test_results", []),
         "result": {
             "verdict": sub_status,
             "passed": passed_tc,
             "total": total_tc,
             "duration_ms": exec_time,
-            "points_earned": problem.points if sub_status == "Accepted" else 0,
+            "points_earned": eval_result.get("score", problem.points if sub_status == "Accepted" else 0),
             "performance_status": eval_result.get("performance_status", "Optimal"),
             "expected_complexity": getattr(problem, "expected_complexity", ""),
             "explanation": getattr(problem, "explanation", "") or getattr(problem, "description", ""),
             "solution_code": getattr(problem, "solution_code", ""),
-            "test_results": eval_result["test_results"],
+            "test_results": eval_result.get("test_results", []),
         }
     }, status=status.HTTP_201_CREATED)
 
@@ -992,10 +1022,23 @@ def run_sample_code(request):
     problem_id = request.data.get("problem_id")
     language = request.data.get("language", "python")
     code = request.data.get("code", "")
+    files_payload = request.data.get("files")
 
     problem = CodingProblems.objects.filter(problem_id=problem_id).first()
     if not problem:
         return Response({"status": False, "message": "Problem not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    if problem.question_type == "django_debug":
+        from .django_assessment_runner import evaluate_django_project_problem
+        user = _get_authenticated_user(request)
+        candidate_files = _collect_practice_django_files(user, problem, files_payload if isinstance(files_payload, dict) else None)
+        eval_result = evaluate_django_project_problem(
+            problem=problem,
+            candidate_files=candidate_files,
+            max_marks=problem.points,
+            include_hidden=False,
+        )
+        return Response(eval_result)
 
     from .codelab_evaluator import evaluate_test_cases
     eval_result = evaluate_test_cases(
@@ -1013,6 +1056,129 @@ def run_sample_code(request):
         "duration_ms": eval_result["total_duration_ms"],
         "test_results": eval_result["test_results"],
     })
+
+
+def _ensure_practice_codelab_project(user, problem: CodingProblems) -> Tuple[Any, List[str]]:
+    from .codelab_models import CodeProject, ProjectFile, WorkspaceSession
+    from .codelab_runner import sync_db_files_to_workspace
+    from .django_assessment_runner import compute_locked_files
+
+    locked_paths = compute_locked_files(problem.project_files or {})
+    proj = CodeProject.objects.filter(
+        user=user,
+        execution_settings__practice_problem_id=problem.problem_id,
+    ).first()
+    if proj is not None:
+        return proj, locked_paths
+
+    proj_id = f"proj_prac_{uuid.uuid4().hex[:12]}"
+    proj = CodeProject.objects.create(
+        project_id=proj_id,
+        user=user,
+        title=problem.title[:180],
+        slug=f"{slugify(problem.title)[:40]}-{proj_id[-6:]}",
+        project_type="django",
+        language="python",
+        description=problem.description[:500],
+        is_public=False,
+        execution_settings={
+            "practice_problem_id": problem.problem_id,
+            "locked_paths": locked_paths,
+        },
+        status="ready",
+    )
+    for rel_path, content in dict(problem.project_files or {}).items():
+        clean_path = str(rel_path).replace("\\", "/").lstrip("/")
+        if not clean_path:
+            continue
+        text = str(content or "")
+        ProjectFile.objects.create(
+            file_id=f"file_{uuid.uuid4().hex[:12]}",
+            project=proj,
+            path=clean_path,
+            name=clean_path.split("/")[-1],
+            is_directory=False,
+            content=text,
+            size_bytes=len(text.encode("utf-8")),
+        )
+    workspace_dir = sync_db_files_to_workspace(proj)
+    try:
+        from .codelab_sql import ProjectDatabaseCatalog
+        cat = ProjectDatabaseCatalog(workspace_dir=workspace_dir, project_id=proj.project_id)
+        cat.set_django_database("default_db")
+    except Exception:
+        pass
+    WorkspaceSession.objects.get_or_create(
+        project=proj,
+        defaults={
+            "session_id": f"sess_{uuid.uuid4().hex[:12]}",
+            "user": user,
+            "status": "stopped",
+        },
+    )
+    return proj, locked_paths
+
+
+def _collect_practice_django_files(user, problem: CodingProblems, files_payload: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    merged: Dict[str, str] = {str(k): str(v) for k, v in (problem.project_files or {}).items()}
+    if user is not None:
+        from .codelab_models import CodeProject
+        proj = CodeProject.objects.filter(
+            user=user,
+            execution_settings__practice_problem_id=problem.problem_id,
+        ).first()
+        if proj is not None:
+            for pf in proj.files.filter(is_directory=False):
+                merged[pf.path] = pf.content or ""
+    if isinstance(files_payload, dict) and files_payload:
+        for k, v in files_payload.items():
+            clean_k = str(k).replace("\\", "/").lstrip("/")
+            if clean_k:
+                merged[clean_k] = str(v if v is not None else "")
+    return merged
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def practice_problem_codelab_workspace(request, problem_id: str):
+    """Provision or return the user's isolated CodeLab workspace for a standalone django_debug problem."""
+    user = _get_authenticated_user(request)
+    if not user:
+        return Response({"status": False, "message": "Sign in required to open Django workspace."}, status=status.HTTP_401_UNAUTHORIZED)
+    problem = get_object_or_404(CodingProblems, problem_id=problem_id)
+    proj, locked_paths = _ensure_practice_codelab_project(user, problem)
+    return Response({"status": True, "codelab_project_id": proj.project_id, "locked_paths": locked_paths})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def practice_problem_codelab_reset(request, problem_id: str):
+    """Reset the user's standalone django_debug Practice workspace back to starter files."""
+    user = _get_authenticated_user(request)
+    if not user:
+        return Response({"status": False, "message": "Sign in required."}, status=status.HTTP_401_UNAUTHORIZED)
+    problem = get_object_or_404(CodingProblems, problem_id=problem_id)
+    proj, locked_paths = _ensure_practice_codelab_project(user, problem)
+    from .codelab_models import ProjectFile
+    from .codelab_runner import sync_db_files_to_workspace
+
+    proj.files.all().delete()
+    for rel_path, content in dict(problem.project_files or {}).items():
+        clean_path = str(rel_path).replace("\\", "/").lstrip("/")
+        if not clean_path:
+            continue
+        text = str(content or "")
+        ProjectFile.objects.create(
+            file_id=f"file_{uuid.uuid4().hex[:12]}",
+            project=proj,
+            path=clean_path,
+            name=clean_path.split("/")[-1],
+            is_directory=False,
+            content=text,
+            size_bytes=len(text.encode("utf-8")),
+        )
+    sync_db_files_to_workspace(proj)
+    return Response({"status": True, "codelab_project_id": proj.project_id, "locked_paths": locked_paths})
 
 
 

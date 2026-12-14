@@ -19,8 +19,10 @@ from django.urls import path, include
 from . import views
 from . import admin_views
 from . import admin_accounts_views
+from . import admin_notifications_views
 from skiltrix import payments_admin
 from skiltrix.admin import company_assessments_dashboard_view
+from transporthub import admin_api as th_admin_api
 from django.conf import settings
 from django.conf.urls.static import static
 
@@ -31,7 +33,6 @@ ADS_TXT_CONTENT = "google.com, pub-8687126461256058, DIRECT, f08c47fec0942fa0\n"
 
 urlpatterns = [
     path('admin/company-assessments-dashboard/', admin.site.admin_view(company_assessments_dashboard_view), name="company-assessments-dashboard"),
-    path('admin/', admin.site.urls),
     path('', views.index, name="index"),
     path('sitemap.xml', generate_sitemap_xml, name="sitemap_xml"),
     path('robots.txt', generate_robots_txt, name="robots_txt"),
@@ -58,6 +59,7 @@ urlpatterns = [
     # Admin Management REST API Endpoints
     path('api/admin/stats/', admin_views.get_admin_stats, name="admin_stats"),
     path('api/admin/analytics/', admin_views.get_admin_analytics, name="admin_analytics"),
+    path('api/admin/skiltrix/activity-analytics/', admin_views.get_skiltrix_activity_analytics, name="admin_skiltrix_activity_analytics"),
     path('api/admin/users/', admin_views.admin_users, name="admin_users"),
     path('api/admin/users/<int:user_id>/', admin_views.admin_users, name="admin_user_detail"),
     path('api/admin/logs/', admin_views.admin_logs, name="admin_logs"),
@@ -65,11 +67,29 @@ urlpatterns = [
     path('api/admin/blueprints/<str:bp_id>/', admin_views.admin_blueprints, name="admin_blueprint_detail"),
     path('api/admin/blueprints/<str:bp_id>/images/', admin_views.admin_blueprint_images, name="admin_blueprint_images"),
     path('api/admin/database/tables/', admin_views.admin_database_tables, name="admin_database_tables"),
+    path('api/admin/database/tables/<str:table_name>/', admin_views.admin_database_table_data, name="admin_database_table_data"),
     path('api/admin/categories/', admin_views.admin_categories, name="admin_categories"),
     path('api/admin/categories/<str:cat_id>/', admin_views.admin_categories, name="admin_categories_detail"),
-    path('api/admin/transport_hub/', admin_views.admin_transport_hub, name="admin_transport_hub"),
+    path('api/admin/transport_hub/', th_admin_api.admin_transport_hub, name="admin_transport_hub"),
+    path('api/admin/transport_hub/import-json/', th_admin_api.admin_transport_import_json, name="admin_transport_import_json"),
+    path('api/admin/transport_hub/export/', th_admin_api.admin_transport_export, name="admin_transport_export"),
+    path('api/admin/transport_hub/stations/', th_admin_api.admin_transport_stations, name="admin_transport_stations"),
+    path('api/admin/transport_hub/stations/<int:station_id>/', th_admin_api.admin_transport_stations, name="admin_transport_station_detail"),
+    path('api/admin/transport_hub/trains/', th_admin_api.admin_transport_trains, name="admin_transport_trains"),
+    path('api/admin/transport_hub/trains/<int:train_id>/', th_admin_api.admin_transport_trains, name="admin_transport_train_detail"),
+    path('api/admin/transport_hub/operating-days/', th_admin_api.admin_transport_operating_days, name="admin_transport_operating_days"),
+    path('api/admin/transport_hub/operating-days/<int:day_id>/', th_admin_api.admin_transport_operating_days, name="admin_transport_operating_day_detail"),
+    path('api/admin/transport_hub/accommodations/', th_admin_api.admin_transport_accommodations, name="admin_transport_accommodations"),
+    path('api/admin/transport_hub/accommodations/<int:accom_id>/', th_admin_api.admin_transport_accommodations, name="admin_transport_accommodation_detail"),
+    path('api/admin/transport_hub/train-accommodations/', th_admin_api.admin_transport_train_accommodations, name="admin_transport_train_accommodations"),
+    path('api/admin/transport_hub/train-accommodations/<int:ta_id>/', th_admin_api.admin_transport_train_accommodations, name="admin_transport_train_accommodation_detail"),
+    path('api/admin/transport_hub/stops/', th_admin_api.admin_transport_stops, name="admin_transport_stops"),
+    path('api/admin/transport_hub/stops/<int:stop_id>/', th_admin_api.admin_transport_stops, name="admin_transport_stop_detail"),
     path('api/admin/contacts/', admin_views.admin_contact_submissions, name="admin_contact_submissions"),
     path('api/admin/contacts/<int:submission_id>/', admin_views.admin_contact_submissions, name="admin_contact_submission_detail"),
+    path('api/admin/notifications/', admin_notifications_views.admin_notifications, name="admin_notifications"),
+    path('api/admin/notifications/mark-all-read/', admin_notifications_views.admin_notifications_mark_all_read, name="admin_notifications_mark_all_read"),
+    path('api/admin/notifications/<str:task_id>/', admin_notifications_views.admin_notifications, name="admin_notification_detail"),
 
 
     # Central Accounts & SSO Identity System
@@ -112,3 +132,6 @@ handler502 = 'apis.views.er_502'
 handler503 = 'apis.views.er_503'
 handler504 = 'apis.views.er_504'
 handler505 = 'apis.views.er_505'
+
+
+

@@ -120,6 +120,7 @@ class CodingProblemDetailSerializer(serializers.ModelSerializer):
     sample_test_cases = serializers.SerializerMethodField()
     starter_codes = serializers.SerializerMethodField()
     has_solution = serializers.SerializerMethodField()
+    locked_files = serializers.SerializerMethodField()
 
     class Meta:
         model = CodingProblems
@@ -129,8 +130,15 @@ class CodingProblemDetailSerializer(serializers.ModelSerializer):
             "output_format", "constraints", "expected_complexity",
             "error_snippet", "expected_behavior",
             "time_limit_seconds", "memory_limit_mb",
-            "starter_codes", "hints", "sample_test_cases", "has_solution", "created_at"
+            "starter_codes", "project_files", "locked_files",
+            "hints", "sample_test_cases", "has_solution", "created_at"
         ]
+
+    def get_locked_files(self, obj):
+        if obj.question_type != "django_debug" or not obj.project_files:
+            return []
+        from .django_assessment_runner import compute_locked_files
+        return compute_locked_files(obj.project_files)
 
     def get_sample_test_cases(self, obj):
         samples = obj.test_cases.filter(is_sample=True).order_by("order")

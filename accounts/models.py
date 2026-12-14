@@ -307,3 +307,41 @@ class AuthenticationAuditLog(models.Model):
     def __str__(self):
         user_display = getattr(self.user, "email", "Anonymous")
         return f"[{self.created_at:%Y-%m-%d %H:%M}] {self.event_type} - {user_display} ({self.status})"
+
+
+class AdminTaskNotification(models.Model):
+    """Task assignments & notifications sent by Super Admins to lower-level admins."""
+    task_id = models.CharField(max_length=50, unique=True, db_index=True)
+    title = models.CharField(max_length=255)
+    description = models.TextField(blank=True, default="")
+    target_route = models.CharField(max_length=255, default="/")
+    priority = models.CharField(max_length=20, default="normal")
+    status = models.CharField(max_length=20, default="pending")
+    is_read = models.BooleanField(default=False)
+    assigned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        to_field="user_id",
+        db_column="assigned_by_id",
+        related_name="assigned_admin_tasks",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    assigned_to = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        to_field="user_id",
+        db_column="assigned_to_id",
+        related_name="received_admin_tasks",
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "admin_task_notifications"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"{self.task_id}: {self.title} ({self.status})"

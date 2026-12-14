@@ -1,7 +1,19 @@
 import random
 import string
 from django.utils import timezone
-from .models import BP, BpDlv, TotalActivity, AllErrors
+from .models import BP, BpDlv, TotalActivity, AllErrors, AllUsers
+
+
+def _sanitize_user_id(user_id):
+    """Return a valid AllUsers user_id or None so telemetry never fails on FK constraints."""
+    if not user_id:
+        return None
+    uid = str(user_id).strip()
+    if not uid:
+        return None
+    if AllUsers.objects.filter(user_id=uid).exists():
+        return uid
+    return None
 
 
 def unique_id(k=20, *args, **kwargs):
@@ -31,7 +43,7 @@ def generate_otp(length=6):
 def insert_activity(ip, version, activity_id, platform, platform_name, user_id=None, utm_source=None, utm_medium=None, utm_campaign=None):
     TotalActivity.objects.create(
         ip=ip,
-        user_id=user_id,
+        user_id=_sanitize_user_id(user_id),
         activity_id=activity_id,
         total_id=unique_id(),
         version=version,
@@ -44,12 +56,12 @@ def insert_activity(ip, version, activity_id, platform, platform_name, user_id=N
     print("Executed: ", activity_id, "utm_source:", utm_source)
 
 
-def insert_error(ip, version, error_msg, activity, error_code, platform, platform_name, user_id=None, utm_source=None, utm_medium=None, utm_campaign=None):
+def insert_error(ip, version, error_msg, activity, error_code=500, platform="web", platform_name="sfs_blueprints", user_id=None, utm_source=None, utm_medium=None, utm_campaign=None):
     AllErrors.objects.create(
         ip=ip,
         error_id=unique_id(),
         error_msg=error_msg,
-        user_id=user_id,
+        user_id=_sanitize_user_id(user_id),
         activity=activity,
         version=version,
         error_code=error_code,

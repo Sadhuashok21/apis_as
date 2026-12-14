@@ -13,9 +13,6 @@ class Stations(models.Model):
         db_table = "th_stations"
 
 
-
-
-
 class Trains(models.Model):
     train_no = models.PositiveIntegerField(unique=True)
     train_name = models.CharField(max_length=100)
@@ -40,7 +37,6 @@ class Trains(models.Model):
     total_distance_km = models.DecimalField(
         max_digits=8, decimal_places=2, blank=True, null=True
     )
-    
     is_active = models.BooleanField(default=True)
 
     def __str__(self):
@@ -133,6 +129,8 @@ class TrainAccomdation(models.Model):
 
 
 class TrainStops(models.Model):
+    """Timetable row modeled after Indian Railways Trains at a Glance (TAG-26)."""
+
     train = models.ForeignKey(
         Trains,
         on_delete=models.CASCADE,
@@ -140,22 +138,16 @@ class TrainStops(models.Model):
         db_column="train_id",
     )
 
-    from_station = models.ForeignKey(
+    station = models.ForeignKey(
         Stations,
         on_delete=models.PROTECT,
-        related_name="train_stops_from",
-        db_column="from_station_id",
+        related_name="train_stops",
+        db_column="station_id",
     )
 
-
-    to_station = models.ForeignKey(
-        Stations,
-        on_delete=models.PROTECT,
-        related_name="train_stops_to",
-        db_column="to_station_id",
-    )
-
-    is_stop = models.BooleanField(default=False)
+    stop_sequence = models.PositiveIntegerField(default=1)
+    is_stop = models.BooleanField(default=True)
+    is_destination = models.BooleanField(default=False)
 
     arrival_time = models.TimeField(blank=True, null=True)
     departure_time = models.TimeField(blank=True, null=True)
@@ -167,10 +159,16 @@ class TrainStops(models.Model):
         null=True,
     )
 
+    day_count = models.PositiveSmallIntegerField(default=1)
+    via_station_note = models.CharField(max_length=100, blank=True, null=True)
+    to_table_no = models.CharField(max_length=20, blank=True, null=True)
+    table_page_no = models.CharField(max_length=20, blank=True, null=True)
+
     def __str__(self):
-        return f"{self.train.train_no} - {self.station.station_code}"
+        return f"{self.train.train_no} - #{self.stop_sequence} {self.station.station_code}"
 
     class Meta:
         managed = True
         db_table = "th_train_stops"
+        ordering = ["train", "stop_sequence", "id"]
         
