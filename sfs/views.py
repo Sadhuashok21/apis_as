@@ -7,7 +7,7 @@ from . import utils
 from django.db import connection
 from .models import *
 from .utils import get_client_ip, unique_id
-from django.db.models import Count, F, Q
+from django.db.models import Case, Count, F, IntegerField, Q, Value, When
 from django.views import View
 from dotenv import load_dotenv
 from django.views.decorators.csrf import csrf_exempt
@@ -1185,6 +1185,376 @@ class Mods21ListView(generics.ListAPIView):
 
 
 mods_2_1 = Mods21ListView.as_view()
+
+
+def _order_by_position(qs):
+    """Order blueprints with explicit position > 0 first (ascending), then newest."""
+    return qs.annotate(
+        _pos_unset=Case(
+            When(position__gt=0, then=Value(0)),
+            default=Value(1),
+            output_field=IntegerField(),
+        )
+    ).order_by("_pos_unset", "position", "-id")
+
+
+class Blueprints22ListView(generics.ListAPIView):
+    """
+    DRF List view for 2.2 blueprints ordered by position value (ascending > 0 first, then -id).
+    Supports ?page=, ?off=, ?page_size=, ?type=, ?category_id=, ?search=, and ?user_id=.
+    """
+    serializer_class = Blueprint22Serializer
+    pagination_class = BlueprintPagination
+
+    def get_queryset(self):
+        bp_type = self.request.query_params.get("type", "blueprint")
+        category_id = self.request.query_params.get("category_id")
+        search = self.request.query_params.get("search")
+        user_id = self.request.query_params.get("user_id", "").strip()
+
+        qs = BP.objects.filter(status="approved").select_related("user").prefetch_related("bp_category_bp__category")
+        if bp_type and bp_type != "all":
+            qs = qs.filter(type=bp_type)
+        if category_id and category_id not in ("all", "All"):
+            qs = qs.filter(bp_category_bp__category__category_id=category_id)
+        if search and search.strip():
+            qs = qs.filter(name__icontains=search.strip())
+        if user_id:
+            user_obj = get_user_object(user_id)
+            if user_obj:
+                qs = qs.filter(user=user_obj)
+            else:
+                qs = qs.none()
+        return _order_by_position(qs)
+
+
+blueprints_2_2 = Blueprints22ListView.as_view()
+
+
+class Planets22ListView(generics.ListAPIView):
+    """DRF List view for 2.2 planets ordered by position value."""
+    serializer_class = Blueprint22Serializer
+    pagination_class = PlanetPagination
+
+    def get_queryset(self):
+        search = self.request.query_params.get("search")
+        qs = BP.objects.filter(status="approved", type="planet").select_related("user").prefetch_related("bp_category_bp__category")
+        if search and search.strip():
+            qs = qs.filter(name__icontains=search.strip())
+        return _order_by_position(qs)
+
+
+planets_2_2 = Planets22ListView.as_view()
+
+
+class Mods22ListView(generics.ListAPIView):
+    """DRF List view for 2.2 mods ordered by position value."""
+    serializer_class = Blueprint22Serializer
+    pagination_class = ModsPagination
+
+    def get_queryset(self):
+        search = self.request.query_params.get("search")
+        qs = BP.objects.filter(status="approved", type="mod").select_related("user").prefetch_related("bp_category_bp__category")
+        if search and search.strip():
+            qs = qs.filter(name__icontains=search.strip())
+        return _order_by_position(qs)
+
+
+mods_2_2 = Mods22ListView.as_view()
+
+
+def user_blueprints_2_2(request):
+    """
+    Return all blueprints/planets/mods uploaded by a specific user along with aggregate views & engagement totals.
+    Supports ?user_id= (or authenticated user / X-User-Id), optional ?type=, optional ?status=.
+    """
+    raw_uid = (
+        request.GET.get("user_id", "").strip()
+        or request.headers.get("X-User-Id", "").strip()
+    )
+    if not raw_uid and getattr(request, "user", None) and request.user.is_authenticated:
+        raw_uid = getattr(request.user, "user_id", "") or str(request.user.id)
+
+    if not raw_uid:
+        return JsonResponse({"status": False, "message": "user_id is required", "blueprints": []}, status=400)
+
+    user_obj = get_user_object(raw_uid)
+    if not user_obj:
+        return JsonResponse({"status": False, "message": "User not found", "blueprints": []}, status=404)
+
+    qs = BP.objects.filter(user=user_obj).select_related("user").prefetch_related("bp_category_bp__category")
+    bp_type = request.GET.get("type", "").strip()
+    if bp_type and bp_type != "all":
+        qs = qs.filter(type=bp_type)
+    status_filter = request.GET.get("status", "").strip()
+    if status_filter and status_filter != "all":
+        qs = qs.filter(status=status_filter)
+
+    qs = _order_by_position(qs)
+    serialized = Blueprint22Serializer(qs, many=True).data
+
+    total_views = sum((b.views or 0) for b in qs)
+    total_fviews = sum((b.fviews or 0) for b in qs)
+    total_downloads = sum((b.downloads or 0) for b in qs)
+    total_likes = sum((b.likes or 0) for b in qs)
+
+    return JsonResponse({
+        "status": True,
+        "user_id": user_obj.user_id,
+        "user_name": user_obj.name or user_obj.username,
+        "total_uploads": len(serialized),
+        "total_views": total_views,
+        "total_fviews": total_fviews,
+        "total_downloads": total_downloads,
+        "total_likes": total_likes,
+        "blueprints": serialized,
+    }, safe=False)
+
+
+def _parse_ad_bool(val, default=False):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("yes", "true", "1", "y"):
+        return True
+    if s in ("no", "false", "0", "n", ""):
+        return False
+    return default
+
+
+def _parse_ad_revenue(val):
+    from decimal import Decimal, InvalidOperation
+    import re as _re
+    if val is None:
+        return Decimal("0")
+    s = str(val).strip()
+    m = _re.search(r"[-+]?\d+(?:\.\d+)?", s)
+    if not m:
+        return Decimal("0")
+    try:
+        return Decimal(m.group(0))
+    except InvalidOperation:
+        return Decimal("0")
+
+
+def _parse_ad_int(val, default=None):
+    import re as _re
+    if val is None or val == "":
+        return default
+    m = _re.search(r"-?\d+", str(val))
+    if not m:
+        return default
+    try:
+        return int(m.group(0))
+    except ValueError:
+        return default
+
+
+@csrf_exempt
+def store_ad_serving_report(request):
+    """
+    Store or update mobile Ad Serving / Mediation Reports (IMPRESSION, PAID_EVENT, REWARD_EARNED, AD_LOADED, etc.).
+    Accepts JSON POST, form POST, or GET query params.
+    """
+    import json as _json
+    from datetime import timedelta as _td
+    from django.db.models import Sum as _Sum
+
+    params = {}
+    if request.method == "POST":
+        try:
+            body_data = _json.loads(request.body.decode("utf-8"))
+            if isinstance(body_data, dict):
+                params.update(body_data)
+        except Exception:
+            for k, v in request.POST.items():
+                params[k] = v
+    for k, v in request.GET.items():
+        if k not in params:
+            params[k] = v
+
+    record_id = str(params.get("record_id") or params.get("recordId") or params.get("id") or "").strip()
+    event_type = str(params.get("event_type") or params.get("eventType") or params.get("event") or "IMPRESSION").strip().upper()
+    placement = str(params.get("placement") or "").strip()
+    ad_format = str(params.get("ad_format") or params.get("format") or "").strip()
+    request_sdk = str(params.get("request_sdk") or params.get("requestSdk") or "").strip()
+    serving_network = str(params.get("serving_network") or params.get("servingNetwork") or params.get("winner") or "").strip()
+    mediation = str(params.get("mediation") or "").strip()
+    adapter_class = str(params.get("adapter_class") or params.get("adapterClass") or params.get("adapter") or "").strip()
+    ad_source_name = str(params.get("ad_source_name") or params.get("adSourceName") or "").strip()
+
+    ad_loaded = _parse_ad_bool(params.get("ad_loaded") if "ad_loaded" in params else params.get("adLoaded"), default=(event_type in ("AD_LOADED", "IMPRESSION", "PAID_EVENT")))
+    impression = _parse_ad_bool(params.get("impression"), default=(event_type in ("IMPRESSION", "PAID_EVENT")))
+    paid_event = _parse_ad_bool(params.get("paid_event") if "paid_event" in params else params.get("paidEvent"), default=(event_type == "PAID_EVENT"))
+    reward_earned = _parse_ad_bool(params.get("reward_earned") if "reward_earned" in params else params.get("rewardEarned"), default=(event_type == "REWARD_EARNED"))
+
+    revenue = _parse_ad_revenue(params.get("revenue"))
+    currency = str(params.get("currency") or "USD").strip().upper()[:10] or "USD"
+    latency_ms = _parse_ad_int(params.get("latency_ms") if "latency_ms" in params else params.get("latency"), default=None)
+    attempts = _parse_ad_int(params.get("attempts"), default=1) or 1
+    ad_status = str(params.get("status") or "").strip()
+    bp_id = str(params.get("bp_id") or "").strip()
+    app_version = str(params.get("app_version") or params.get("version") or "2.2").strip()[:20]
+    raw_report = str(params.get("raw_report") or "").strip()
+
+    raw_uid = str(params.get("user_id") or request.headers.get("X-User-Id", "") or "").strip()
+    if not raw_uid and getattr(request, "user", None) and request.user.is_authenticated:
+        raw_uid = getattr(request.user, "user_id", "") or str(request.user.id)
+    user_obj = get_user_object(raw_uid) if raw_uid else None
+    client_ip = get_client_ip(request)
+
+    try:
+        # Enrich recent record with same record_id + placement + ip when PAID_EVENT or REWARD_EARNED arrives
+        existing = None
+        if record_id and event_type in ("PAID_EVENT", "REWARD_EARNED"):
+            cutoff = timezone.now() - _td(minutes=15)
+            existing = (
+                AdServingReport.objects.filter(
+                    record_id=record_id,
+                    placement=placement,
+                    ip=client_ip,
+                    created_at__gte=cutoff,
+                )
+                .order_by("-created_at")
+                .first()
+            )
+
+        if existing:
+            existing.event_type = event_type
+            existing.ad_loaded = existing.ad_loaded or ad_loaded
+            existing.impression = existing.impression or impression
+            existing.paid_event = existing.paid_event or paid_event
+            existing.reward_earned = existing.reward_earned or reward_earned
+            if revenue > 0:
+                existing.revenue = revenue
+            if currency:
+                existing.currency = currency
+            if serving_network:
+                existing.serving_network = serving_network
+            if mediation:
+                existing.mediation = mediation
+            if adapter_class:
+                existing.adapter_class = adapter_class
+            if ad_source_name:
+                existing.ad_source_name = ad_source_name
+            if latency_ms is not None:
+                existing.latency_ms = latency_ms
+            if ad_status:
+                existing.status = ad_status
+            if raw_report:
+                existing.raw_report = (existing.raw_report + "\n" + raw_report).strip()
+            existing.save()
+            report = existing
+            created = False
+        else:
+            report = AdServingReport.objects.create(
+                report_id=f"ad_{unique_id(14).lower()}",
+                record_id=record_id[:50],
+                event_type=event_type[:40],
+                placement=placement[:80],
+                ad_format=ad_format[:40],
+                request_sdk=request_sdk[:80],
+                serving_network=serving_network[:80],
+                mediation=mediation[:120],
+                adapter_class=adapter_class[:255],
+                ad_source_name=ad_source_name[:120],
+                ad_loaded=ad_loaded,
+                impression=impression,
+                paid_event=paid_event,
+                reward_earned=reward_earned,
+                revenue=revenue,
+                currency=currency,
+                latency_ms=latency_ms,
+                attempts=attempts,
+                status=ad_status[:50],
+                bp_id=bp_id[:50],
+                user=user_obj,
+                ip=client_ip[:50],
+                app_version=app_version,
+                raw_report=raw_report,
+            )
+            created = True
+
+        return JsonResponse({
+            "status": True,
+            "created": created,
+            "report_id": report.report_id,
+            "record_id": report.record_id,
+            "event_type": report.event_type,
+            "placement": report.placement,
+            "revenue": str(report.revenue),
+            "currency": report.currency,
+            "paid_event": report.paid_event,
+            "reward_earned": report.reward_earned,
+        })
+    except Exception as e:
+        return JsonResponse({"status": False, "error": str(e)}, status=500)
+
+
+def list_ad_serving_reports(request):
+    """Retrieve stored Ad Serving Reports and aggregate revenue/impression/reward totals."""
+    from django.db.models import Sum as _Sum
+
+    try:
+        placement = request.GET.get("placement", "").strip()
+        event_type = request.GET.get("event_type", "").strip().upper()
+        limit = min(200, max(1, int(request.GET.get("limit", 50))))
+
+        qs = AdServingReport.objects.select_related("user").all().order_by("-created_at")
+        if placement:
+            qs = qs.filter(placement=placement)
+        if event_type:
+            qs = qs.filter(event_type=event_type)
+
+        agg = qs.aggregate(
+            total_revenue=_Sum("revenue"),
+        )
+        reports = [
+            {
+                "report_id": r.report_id,
+                "record_id": r.record_id,
+                "event_type": r.event_type,
+                "placement": r.placement,
+                "ad_format": r.ad_format,
+                "request_sdk": r.request_sdk,
+                "serving_network": r.serving_network,
+                "mediation": r.mediation,
+                "adapter_class": r.adapter_class,
+                "ad_source_name": r.ad_source_name,
+                "ad_loaded": r.ad_loaded,
+                "impression": r.impression,
+                "paid_event": r.paid_event,
+                "reward_earned": r.reward_earned,
+                "revenue": str(r.revenue),
+                "currency": r.currency,
+                "latency_ms": r.latency_ms,
+                "attempts": r.attempts,
+                "status": r.status,
+                "bp_id": r.bp_id,
+                "user_id": r.user.user_id if r.user else None,
+                "ip": r.ip,
+                "app_version": r.app_version,
+                "created_at": timezone.localtime(r.created_at).strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
+            }
+            for r in qs[:limit]
+        ]
+
+        return JsonResponse({
+            "status": True,
+            "summary": {
+                "total_records": qs.count(),
+                "total_impressions": qs.filter(impression=True).count(),
+                "total_paid_events": qs.filter(paid_event=True).count(),
+                "total_rewards": qs.filter(reward_earned=True).count(),
+                "total_revenue": str(agg["total_revenue"] or 0),
+                "currency": "USD",
+            },
+            "reports": reports,
+        })
+    except Exception as e:
+        return JsonResponse({"status": False, "error": str(e)}, status=500)
 
 
 

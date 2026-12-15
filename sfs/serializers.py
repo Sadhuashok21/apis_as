@@ -106,3 +106,24 @@ class Blueprint21Serializer(serializers.ModelSerializer):
                         'cat_id': cat.category.category_id,
                     })
         return cats
+
+
+class Blueprint22Serializer(Blueprint21Serializer):
+    """
+    Serializer for 2.2 endpoints including position, type, status, real_views, and zip_url.
+    """
+    real_views = serializers.IntegerField(source='views', read_only=True)
+    zip_url = serializers.SerializerMethodField()
+
+    class Meta(Blueprint21Serializer.Meta):
+        fields = Blueprint21Serializer.Meta.fields + [
+            'position',
+            'type',
+            'status',
+            'real_views',
+            'zip_url',
+            'time',
+        ]
+
+    def get_zip_url(self, obj):
+        return get_sfs_zip_url(obj.zipfiles)

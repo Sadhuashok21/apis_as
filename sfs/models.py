@@ -387,3 +387,49 @@ class Stations(models.Model):
     class Meta:
         db_table = 'stations'
         managed = True
+
+
+class AdServingReport(models.Model):
+    """Stores mobile ad serving, mediation, impression, reward, and paid-event reports."""
+    report_id = models.CharField(max_length=50, unique=True, db_index=True)
+    record_id = models.CharField(max_length=50, blank=True, default="", db_index=True)
+    event_type = models.CharField(max_length=40, default="IMPRESSION", db_index=True)
+    placement = models.CharField(max_length=80, blank=True, default="", db_index=True)
+    ad_format = models.CharField(max_length=40, blank=True, default="")
+    request_sdk = models.CharField(max_length=80, blank=True, default="")
+    serving_network = models.CharField(max_length=80, blank=True, default="")
+    mediation = models.CharField(max_length=120, blank=True, default="")
+    adapter_class = models.CharField(max_length=255, blank=True, default="")
+    ad_source_name = models.CharField(max_length=120, blank=True, default="")
+    ad_loaded = models.BooleanField(default=False)
+    impression = models.BooleanField(default=False)
+    paid_event = models.BooleanField(default=False)
+    reward_earned = models.BooleanField(default=False)
+    revenue = models.DecimalField(max_digits=14, decimal_places=6, default=0)
+    currency = models.CharField(max_length=10, default="USD")
+    latency_ms = models.IntegerField(null=True, blank=True)
+    attempts = models.IntegerField(default=1)
+    status = models.CharField(max_length=50, blank=True, default="")
+    bp_id = models.CharField(max_length=50, blank=True, default="")
+    user = models.ForeignKey(
+        AllUsers,
+        null=True,
+        blank=True,
+        to_field="user_id",
+        db_column="user_id",
+        related_name="ad_serving_reports",
+        on_delete=models.SET_NULL,
+    )
+    ip = models.CharField(max_length=50, blank=True, default="")
+    app_version = models.CharField(max_length=20, blank=True, default="2.2")
+    raw_report = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        managed = True
+        db_table = 'sfs_ad_serving_reports'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f"{self.event_type} | {self.placement} | {self.revenue} {self.currency}"
