@@ -52,6 +52,16 @@ urlpatterns = [
     path('like_blueprint', views.like, name="like_blueprint"),
     path('check_like', views.check_like, name="check_like"),
 
+    # 2.2 start (position-ordered & user uploaded blueprints with views)
+    path('2_2/blueprints', views.blueprints_2_2, name="blueprints_2_2"),
+    path('2_2/planets', views.planets_2_2, name="planets_2_2"),
+    path('2_2/mods', views.mods_2_2, name="mods_2_2"),
+    path('2_2/blueprints/bp', views.inner_bp, name="inner_bp_2_2"),
+    path('2_2/user_blueprints', views.user_blueprints_2_2, name="user_blueprints_2_2"),
+    path('2_2/ad_report', views.store_ad_serving_report, name="store_ad_serving_report"),
+    path('2_2/ad_reports', views.list_ad_serving_reports, name="list_ad_serving_reports"),
+    path('ad_report', views.store_ad_serving_report, name="ad_report"),
+
 
 
     # extra 
