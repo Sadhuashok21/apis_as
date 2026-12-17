@@ -124,18 +124,18 @@ class CodeProjectViewSet(viewsets.ModelViewSet):
         return CodeProjectSerializer
 
     def get_queryset(self):
-        user = get_current_user_or_guest(self.request)
-        if not user:
+        user = getattr(self.request, "user", None)
+        if not user or not getattr(user, "is_authenticated", False):
             return CodeProject.objects.filter(is_public=True)
-        
-        # User projects + public projects
+
+        # Authenticated user projects + public projects
         return CodeProject.objects.filter(models.Q(user=user) | models.Q(is_public=True))
 
     def create(self, request, *args, **kwargs):
-        user = get_current_user_or_guest(request)
-        if not user:
+        user = getattr(request, "user", None)
+        if not user or not getattr(user, "is_authenticated", False):
             return Response(
-                {"status": False, "message": "User identification required to create a project."},
+                {"status": False, "message": "Sign in required to create a project."},
                 status=status.HTTP_401_UNAUTHORIZED
             )
 

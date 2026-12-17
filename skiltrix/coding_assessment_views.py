@@ -20,7 +20,7 @@ from django.utils.dateparse import parse_datetime
 from django.utils.text import slugify
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAdminUser, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import UserRateThrottle
 
@@ -816,22 +816,27 @@ def _check_and_expire_attempt(attempt: AssessmentAttempt) -> Tuple[bool, Optiona
 # ==============================================================================
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([AllowAny])
 def coding_assessment_list(request):
-    """List assessments visible to the student across MCQ, Technical, Coding, Company."""
-    user: AllUsers = request.user
+    """List assessments visible to the student/visitor across MCQ, Technical, Coding, Company."""
+    is_auth = bool(getattr(request.user, "is_authenticated", False))
+    user: Optional[AllUsers] = request.user if is_auth else None
     assessment_type = (request.query_params.get("type") or "").strip().lower()
     category = (request.query_params.get("category") or "").strip()
     search = (request.query_params.get("search") or "").strip()
 
-    assignments = _get_user_assignments_map(user)
+    assignments = _get_user_assignments_map(user) if user else {}
     assigned_ids = list(assignments.keys())
 
     qs = CodingAssessment.objects.all()
-    if not user.is_staff:
+    if user and getattr(user, "is_staff", False):
+        pass
+    elif user:
         qs = qs.filter(active=True).filter(
             Q(assignment_mode="public") | Q(assessment_id__in=assigned_ids)
         )
+    else:
+        qs = qs.filter(active=True, assignment_mode="public")
 
     if assessment_type and assessment_type != "all":
         qs = qs.filter(assessment_type=assessment_type)
@@ -845,16 +850,17 @@ def coding_assessment_list(request):
         )
 
     assessments = list(qs.order_by("-created_at", "id"))
-    attempts_qs = (
-        AssessmentAttempt.objects.filter(
-            user=user, assessment_id__in=[a.assessment_id for a in assessments]
-        )
-        .order_by("-started_at")
-    )
     user_attempts: Dict[str, AssessmentAttempt] = {}
-    for att in attempts_qs:
-        if att.assessment_id not in user_attempts:
-            user_attempts[att.assessment_id] = att
+    if user:
+        attempts_qs = (
+            AssessmentAttempt.objects.filter(
+                user=user, assessment_id__in=[a.assessment_id for a in assessments]
+            )
+            .order_by("-started_at")
+        )
+        for att in attempts_qs:
+            if att.assessment_id not in user_attempts:
+                user_attempts[att.assessment_id] = att
 
     serializer = CodingAssessmentSummarySerializer(
         assessments,

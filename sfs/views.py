@@ -1494,23 +1494,51 @@ def store_ad_serving_report(request):
 
 
 def list_ad_serving_reports(request):
-    """Retrieve stored Ad Serving Reports and aggregate revenue/impression/reward totals."""
-    from django.db.models import Sum as _Sum
+    """Retrieve stored Ad Serving Reports (paginated across all logs) and aggregate totals."""
+    from django.db.models import Q as _Q, Sum as _Sum
 
     try:
         placement = request.GET.get("placement", "").strip()
         event_type = request.GET.get("event_type", "").strip().upper()
-        limit = min(200, max(1, int(request.GET.get("limit", 50))))
+        search = request.GET.get("search", "").strip()
+        page_param = request.GET.get("page")
+        page_size_param = request.GET.get("page_size")
+        limit_param = request.GET.get("limit")
 
         qs = AdServingReport.objects.select_related("user").all().order_by("-created_at")
         if placement:
             qs = qs.filter(placement=placement)
         if event_type:
             qs = qs.filter(event_type=event_type)
+        if search:
+            qs = qs.filter(
+                _Q(record_id__icontains=search)
+                | _Q(report_id__icontains=search)
+                | _Q(placement__icontains=search)
+                | _Q(serving_network__icontains=search)
+                | _Q(ad_source_name__icontains=search)
+                | _Q(adapter_class__icontains=search)
+                | _Q(bp_id__icontains=search)
+                | _Q(ip__icontains=search)
+                | _Q(status__icontains=search)
+            )
 
-        agg = qs.aggregate(
-            total_revenue=_Sum("revenue"),
-        )
+        total_records = qs.count()
+        agg = qs.aggregate(total_revenue=_Sum("revenue"))
+
+        if page_param is not None or page_size_param is not None:
+            page = max(1, int(page_param or 1))
+            page_size = min(200, max(1, int(page_size_param or 25)))
+            offset = (page - 1) * page_size
+            page_qs = qs[offset : offset + page_size]
+            total_pages = max(1, (total_records + page_size - 1) // page_size)
+        else:
+            limit = min(5000, max(1, int(limit_param or 200)))
+            page = 1
+            page_size = limit
+            page_qs = qs[:limit]
+            total_pages = 1
+
         reports = [
             {
                 "report_id": r.report_id,
@@ -1538,19 +1566,30 @@ def list_ad_serving_reports(request):
                 "app_version": r.app_version,
                 "created_at": timezone.localtime(r.created_at).strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
             }
-            for r in qs[:limit]
+            for r in page_qs
         ]
+
+        distinct_placements = sorted(
+            p for p in AdServingReport.objects.values_list("placement", flat=True).distinct() if p
+        )
 
         return JsonResponse({
             "status": True,
             "summary": {
-                "total_records": qs.count(),
+                "total_records": total_records,
                 "total_impressions": qs.filter(impression=True).count(),
                 "total_paid_events": qs.filter(paid_event=True).count(),
                 "total_rewards": qs.filter(reward_earned=True).count(),
                 "total_revenue": str(agg["total_revenue"] or 0),
                 "currency": "USD",
             },
+            "pagination": {
+                "page": page,
+                "page_size": page_size,
+                "total_records": total_records,
+                "total_pages": total_pages,
+            },
+            "placements": distinct_placements,
             "reports": reports,
         })
     except Exception as e:

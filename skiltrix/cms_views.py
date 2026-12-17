@@ -4,13 +4,30 @@ import json
 import uuid
 from pathlib import Path
 from django.conf import settings
+from django.db import transaction
+from django.db.models import Count, Max, Q
+from django.db.models.deletion import ProtectedError
 from django.http import JsonResponse, HttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.utils import timezone
 from django.utils.text import slugify
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny
 
 from apis.cdn_utils import get_st_image_url
-from .cms_models import CmsCourse, CmsPage, CmsMedia, CmsBuildJob
+from .cms_models import (
+    CmsBuildJob,
+    CmsCourse,
+    CmsCourseModule,
+    CmsCourseProjectItem,
+    CmsLearningPathItem,
+    CmsMedia,
+    CmsPage,
+    CmsPageCategory,
+    CmsPageTag,
+    CmsPageVersion,
+    StudentCmsPageProgress,
+)
 from .cms_generator import (
     generate_course_page_files,
     delete_course_page_files,
@@ -20,13 +37,59 @@ from .cms_generator import (
 )
 
 
+def _record_cms_page_version(page: CmsPage, change_note: str = "Updated", created_by: str = "admin") -> None:
+    last_ver = CmsPageVersion.objects.filter(page=page).aggregate(m=Max("version_number")).get("m") or 0
+    CmsPageVersion.objects.create(
+        page=page,
+        version_number=last_ver + 1,
+        title=page.title,
+        draft_html=page.draft_html or "",
+        draft_css=page.draft_css or "",
+        draft_js=page.draft_js or "",
+        seo_title=page.seo_title or "",
+        seo_description=page.seo_description or "",
+        change_note=change_note[:300],
+        created_by=created_by[:120],
+    )
+
+
 def _json_body(request):
+    if isinstance(getattr(request, "data", None), dict):
+        return request.data
     if request.body:
         try:
             return json.loads(request.body.decode("utf-8"))
         except Exception:
             return {}
     return {}
+
+
+def _resolve_user(request):
+    if getattr(request, "user", None) and getattr(request.user, "is_authenticated", False):
+        return request.user
+    from .views import _get_authenticated_user
+
+    return _get_authenticated_user(request)
+
+
+def _is_admin_user(user) -> bool:
+    if not user:
+        return False
+    role = str(getattr(user, "user_type", "") or getattr(user, "role", "") or "").lower()
+    return bool(
+        getattr(user, "is_superuser", False)
+        or getattr(user, "is_staff", False)
+        or role in ("admin", "super_admin", "super admin", "moderator")
+    )
+
+
+def _require_admin(request):
+    user = _resolve_user(request)
+    if not user:
+        return None, JsonResponse({"status": False, "message": "Authentication required"}, status=401)
+    if not _is_admin_user(user):
+        return None, JsonResponse({"status": False, "message": "Admin privileges required"}, status=403)
+    return user, None
 
 
 # ==============================================================================
@@ -55,6 +118,8 @@ def _get_linked_videos_payload(linked_course_id: str) -> list:
     return out
 
 
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
 def cms_courses_api(request):
     """
     GET: List all courses with page counts and status.
@@ -98,6 +163,9 @@ def cms_courses_api(request):
         return JsonResponse({"status": True, "courses": data})
 
     elif request.method == "POST":
+        _, err = _require_admin(request)
+        if err:
+            return err
         body = _json_body(request)
         title = body.get("title", "").strip()
         if not title:
@@ -141,7 +209,8 @@ def cms_courses_api(request):
     return JsonResponse({"status": False, "message": "Method not allowed"}, status=405)
 
 
-@csrf_exempt
+@api_view(["GET", "PUT", "PATCH", "DELETE"])
+@permission_classes([AllowAny])
 def cms_course_detail_api(request, course_id):
     """
     GET, PUT, DELETE for a specific course.
@@ -172,6 +241,9 @@ def cms_course_detail_api(request, course_id):
         })
 
     elif request.method in ["PUT", "PATCH"]:
+        _, err = _require_admin(request)
+        if err:
+            return err
         body = _json_body(request)
         if "title" in body:
             course.title = body["title"].strip()
@@ -205,7 +277,16 @@ def cms_course_detail_api(request, course_id):
         })
 
     elif request.method == "DELETE":
-        course.delete()
+        _, err = _require_admin(request)
+        if err:
+            return err
+        try:
+            course.delete()
+        except ProtectedError:
+            return JsonResponse(
+                {"status": False, "message": "Cannot delete course while shared CMS pages are mapped to it."},
+                status=409,
+            )
         update_cms_manifest()
         return JsonResponse({"status": True, "message": "Course deleted successfully"})
 
@@ -216,25 +297,36 @@ def cms_course_detail_api(request, course_id):
 # PAGE METADATA & CONTENT APIS
 # ==============================================================================
 
-@csrf_exempt
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
 def cms_pages_api(request):
     """
     GET: List all pages (filterable by course_id, status, search).
     POST: Create a draft page metadata record.
     """
     if request.method == "GET":
+        is_admin = _is_admin_user(_resolve_user(request))
         course_id = request.GET.get("course_id", "").strip()
         status = request.GET.get("status", "").strip()
         search = request.GET.get("search", "").strip()
 
-        qs = CmsPage.objects.all().select_related("course", "parent").order_by("course__order", "page_order", "id")
+        qs = CmsPage.objects.all().select_related("course", "parent", "category").annotate(usage_count=Count("course_mappings")).order_by("course__order", "page_order", "id")
+
+        if not is_admin:
+            qs = qs.filter(status="published", is_archived=False)
+        elif status == "archived":
+            qs = qs.filter(Q(is_archived=True) | Q(status="archived"))
+        elif status:
+            qs = qs.filter(status=status, is_archived=False)
 
         if course_id:
             qs = qs.filter(course__course_id=course_id)
-        if status:
-            qs = qs.filter(status=status)
         if search:
-            qs = qs.filter(title__icontains=search)
+            qs = qs.filter(
+                Q(title__icontains=search)
+                | Q(course__title__icontains=search)
+                | Q(slug__icontains=search)
+            )
 
         data = []
         for p in qs:
@@ -251,6 +343,9 @@ def cms_pages_api(request):
                 "url_path": p.url_path,
                 "file_path": p.file_path,
                 "status": p.status,
+                "page_type": getattr(p, "page_type", "theory"),
+                "category_name": p.category.name if p.category else (p.course.category or "Programming"),
+                "usage_count": getattr(p, "usage_count", 0),
                 "page_order": p.page_order,
                 "video_url": p.video_url,
                 "created_at": p.created_at.isoformat(),
@@ -260,6 +355,9 @@ def cms_pages_api(request):
         return JsonResponse({"status": True, "pages": data, "count": len(data)})
 
     elif request.method == "POST":
+        _, err = _require_admin(request)
+        if err:
+            return err
         body = _json_body(request)
         course_id = body.get("course_id", "").strip()
         title = body.get("title", "").strip()
@@ -322,7 +420,8 @@ def cms_pages_api(request):
     return JsonResponse({"status": False, "message": "Method not allowed"}, status=405)
 
 
-@csrf_exempt
+@api_view(["GET", "PUT", "PATCH", "DELETE"])
+@permission_classes([AllowAny])
 def cms_page_detail_api(request, page_id):
     """
     GET: Get page metadata + read existing published content from disk (if exists).
@@ -334,6 +433,8 @@ def cms_page_detail_api(request, page_id):
         return JsonResponse({"status": False, "message": "Page not found"}, status=404)
 
     if request.method == "GET":
+        if not _is_admin_user(_resolve_user(request)) and (page.status != "published" or page.is_archived):
+            return JsonResponse({"status": False, "message": "Page not found"}, status=404)
         # Prefer draft_html (always saved by Save Draft).
         # Fall back to reading from generated TSX file for published pages with no draft yet.
         existing_html = page.draft_html or ""
@@ -367,6 +468,23 @@ def cms_page_detail_api(request, page_id):
                 except Exception:
                     pass
 
+        linked_project = None
+        try:
+            from .ecosystem_models import MarketplaceProject
+            mp = MarketplaceProject.objects.prefetch_related("technologies", "connected_paths").filter(linked_cms_page=page).first()
+            if mp:
+                linked_project = {
+                    "project_id": mp.project_id,
+                    "slug": mp.slug,
+                    "category": mp.category,
+                    "difficulty": mp.difficulty,
+                    "is_published": mp.is_published,
+                    "tech_ids": [t.tech_id for t in mp.technologies.all()],
+                    "path_ids": [lp.path_id for lp in mp.connected_paths.all()],
+                }
+        except Exception:
+            linked_project = None
+
         return JsonResponse({
             "status": True,
             "page": {
@@ -383,6 +501,7 @@ def cms_page_detail_api(request, page_id):
                 "css_path": page.css_path,
                 "js_path": page.js_path,
                 "status": page.status,
+                "page_type": getattr(page, "page_type", "theory"),
                 "page_order": page.page_order,
                 "seo_title": page.seo_title,
                 "seo_description": page.seo_description,
@@ -397,10 +516,14 @@ def cms_page_detail_api(request, page_id):
                 "content_html": existing_html,
                 "content_css": existing_css,
                 "content_js": existing_js,
+                "linked_project": linked_project,
             }
         })
 
     elif request.method in ["PUT", "PATCH"]:
+        _, err = _require_admin(request)
+        if err:
+            return err
         body = _json_body(request)
         old_file_path = page.file_path
         old_url_path = page.url_path
@@ -409,6 +532,9 @@ def cms_page_detail_api(request, page_id):
             new_course = CmsCourse.objects.filter(course_id=body["course_id"]).first()
             if new_course:
                 page.course = new_course
+
+        if body.get("page_type") in ("theory", "project", "both"):
+            page.page_type = body["page_type"]
 
         if "parent_id" in body:
             pid = body["parent_id"]
@@ -471,6 +597,7 @@ def cms_page_detail_api(request, page_id):
             delete_course_page_files(old_file_path)
 
         page.save()
+        _record_cms_page_version(page, change_note="Draft saved")
         if page.status == "published" and old_url_path != page.url_path:
             update_cms_manifest()
 
@@ -486,21 +613,61 @@ def cms_page_detail_api(request, page_id):
         })
 
     elif request.method == "DELETE":
+        admin_user, err = _require_admin(request)
+        if err:
+            return err
+        body = _json_body(request)
+        if body.get("soft_archive") or request.GET.get("soft_archive") == "true":
+            page.is_archived = True
+            page.status = "draft"
+            page.save(update_fields=["is_archived", "status"])
+            _record_cms_page_version(
+                page,
+                change_note="Archived page",
+                created_by=getattr(admin_user, "email", "") or getattr(admin_user, "username", "admin"),
+            )
+            return JsonResponse({"status": True, "archived": True, "message": "Page archived safely."})
+
+        mappings = list(page.course_mappings.select_related("course", "module").all())
+        if mappings:
+            used_in = [
+                {
+                    "item_id": m.item_id,
+                    "course_id": m.course.course_id,
+                    "course_title": m.course.title,
+                    "module_title": m.module.title if m.module else "General",
+                }
+                for m in mappings
+            ]
+            return JsonResponse({
+                "status": False,
+                "in_use": True,
+                "used_in": used_in,
+                "message": f"Page is currently mapped in {len(used_in)} course(s). Detach or archive it instead.",
+            }, status=409)
+
         if page.file_path:
             delete_course_page_files(page.file_path)
-        page.delete()
+        try:
+            page.delete()
+        except ProtectedError:
+            return JsonResponse({"status": False, "in_use": True, "message": "Page is still referenced by course mappings."}, status=409)
         update_cms_manifest()
         return JsonResponse({"status": True, "message": "Page deleted successfully"})
 
     return JsonResponse({"status": False, "message": "Method not allowed"}, status=405)
 
 
-@csrf_exempt
+@api_view(["POST"])
+@permission_classes([AllowAny])
 def cms_publish_page_api(request, page_id):
     """
     POST: Converts editor HTML/content into physical TSX/CSS/JS files,
     updates metadata, sets status to 'published', and refreshes manifest.json.
     """
+    _, err = _require_admin(request)
+    if err:
+        return err
     if request.method != "POST":
         return JsonResponse({"status": False, "message": "POST required"}, status=405)
 
@@ -606,7 +773,36 @@ def cms_publish_page_api(request, page_id):
         page.draft_css = custom_css
         page.draft_js = custom_js
         page.status = "published"
+        page.is_archived = False
         page.save()
+        _record_cms_page_version(page, change_note="Published page")
+
+        if getattr(page, "page_type", "theory") in ("project", "both"):
+            from .ecosystem_models import MarketplaceProject
+            mp = MarketplaceProject.objects.filter(linked_cms_page=page).first()
+            if mp:
+                mp.title = page.title
+                mp.demo_url = page.url_path
+                mp.is_published = True
+                mp.save(update_fields=["title", "demo_url", "is_published"])
+            else:
+                base_slug = slugify(page.slug or page.title) or "project"
+                cand_slug = base_slug[:120]
+                c_idx = 1
+                while MarketplaceProject.objects.filter(slug=cand_slug).exists():
+                    cand_slug = f"{base_slug[:110]}-{c_idx}"
+                    c_idx += 1
+                MarketplaceProject.objects.create(
+                    title=page.title,
+                    slug=cand_slug,
+                    category=(page.course.category or "Web Development").strip(),
+                    short_description=(page.seo_description or f"Hands-on project guide: {page.title}").strip(),
+                    difficulty="intermediate",
+                    is_free=True,
+                    linked_cms_page=page,
+                    demo_url=page.url_path,
+                    is_published=True,
+                )
 
         # Update manifest.json
         manifest = update_cms_manifest()
@@ -632,7 +828,8 @@ def cms_publish_page_api(request, page_id):
 # HIERARCHY & NAVIGATION REORDER APIS
 # ==============================================================================
 
-@csrf_exempt
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
 def cms_navigation_tree_api(request, course_id):
     """
     GET: Returns nested hierarchical tree of all pages for a given course.
@@ -643,7 +840,14 @@ def cms_navigation_tree_api(request, course_id):
         return JsonResponse({"status": False, "message": "Course not found"}, status=404)
 
     if request.method == "GET":
-        pages = CmsPage.objects.filter(course=course).order_by("page_order", "id")
+        is_admin = _is_admin_user(_resolve_user(request))
+        qs = CmsPage.objects.select_related("parent").filter(course=course, is_archived=False)
+        if not is_admin:
+            qs = qs.filter(status="published")
+        if request.GET.get("include_projects", "").lower() not in ("true", "1"):
+            qs = qs.exclude(page_type="project")
+        pages = list(qs.order_by("page_order", "id"))
+        page_by_pid = {p.page_id: p for p in pages}
 
         # Build recursive hierarchy
         by_parent = {}
@@ -665,8 +869,7 @@ def cms_navigation_tree_api(request, course_id):
             items = by_parent.get(parent_db_id, [])
             tree = []
             for it in items:
-                # Find matching DB id for child lookup
-                db_item = next((p for p in pages if p.page_id == it["page_id"]), None)
+                db_item = page_by_pid.get(it["page_id"])
                 children = build_tree(db_item.id) if db_item else []
                 it["children"] = children
                 tree.append(it)
@@ -674,10 +877,117 @@ def cms_navigation_tree_api(request, course_id):
 
         tree = build_tree(None)
         linked_videos = _get_linked_videos_payload(getattr(course, "linked_course_id", "") or "")
+
+        # Centralized Multi-Course Modules + Mapped Learning Path Items (single query, no N+1)
+        items_qs = (
+            CmsLearningPathItem.objects.select_related("cms_page", "cms_page__course", "module")
+            .prefetch_related("prerequisites")
+            .filter(course=course, cms_page__is_archived=False)
+            .order_by("sequence_number", "id")
+        )
+        if not is_admin:
+            items_qs = items_qs.filter(cms_page__status="published")
+
+        items_by_mod = {}
+        for item in items_qs:
+            p = item.cms_page
+            key = item.module.module_id if item.module else "__general__"
+            items_by_mod.setdefault(key, []).append({
+                "item_id": item.item_id,
+                "page_id": p.page_id,
+                "title": item.display_title_override or p.title,
+                "original_title": p.title,
+                "custom_description": item.custom_description,
+                "slug": p.slug,
+                "url_path": p.url_path,
+                "status": p.status,
+                "sequence_number": item.sequence_number,
+                "is_required": item.is_required,
+                "estimated_minutes": item.estimated_minutes or p.estimated_minutes,
+                "source_course_title": p.course.title,
+                "is_shared": p.course_id != course.course_id,
+                "prerequisite_item_ids": [pr.item_id for pr in item.prerequisites.all()],
+            })
+
+        proj_items_qs = (
+            CmsCourseProjectItem.objects.select_related("project", "module")
+            .filter(course=course)
+            .order_by("sequence_number", "id")
+        )
+        if not is_admin:
+            proj_items_qs = proj_items_qs.filter(project__is_published=True)
+        proj_by_mod = {}
+        mapped_projects_list = []
+        for pi in proj_items_qs:
+            pr = pi.project
+            pkey = pi.module.module_id if pi.module else "__general__"
+            p_dict = {
+                "item_id": pi.item_id,
+                "project_id": pr.project_id,
+                "title": pr.title,
+                "slug": pr.slug,
+                "category": pr.category,
+                "difficulty": pr.difficulty,
+                "short_description": pr.short_description,
+                "cover_image": pr.cover_image,
+                "is_free": pr.is_free,
+                "price": pr.price,
+                "is_published": pr.is_published,
+                "sequence_number": pi.sequence_number,
+            }
+            proj_by_mod.setdefault(pkey, []).append(p_dict)
+            mapped_projects_list.append(p_dict)
+
+        modules_payload = []
+        for mod in CmsCourseModule.objects.filter(course=course).order_by("sequence_number", "id"):
+            modules_payload.append({
+                "module_id": mod.module_id,
+                "title": mod.title,
+                "description": mod.description,
+                "sequence_number": mod.sequence_number,
+                "items": items_by_mod.get(mod.module_id, []),
+                "projects": proj_by_mod.get(mod.module_id, []),
+            })
+        if "__general__" in items_by_mod or "__general__" in proj_by_mod:
+            modules_payload.append({
+                "module_id": "__general__",
+                "title": "General",
+                "description": "",
+                "sequence_number": len(modules_payload) + 1,
+                "items": items_by_mod.get("__general__", []),
+                "projects": proj_by_mod.get("__general__", []),
+            })
+
+        from .ecosystem_models import MarketplaceProject
+        proj_q = Q(linked_cms_page__course=course) | Q(linked_cms_page__course_mappings__course=course) | Q(course_folder_mappings__course=course)
+        linked_cid = (getattr(course, "linked_course_id", "") or "").strip()
+        if linked_cid:
+            proj_q = proj_q | Q(connected_courses__course_id=linked_cid)
+        proj_qs = MarketplaceProject.objects.filter(proj_q, is_published=True).distinct().order_by("id")
+        seen_proj_ids = set()
+        projects_payload = []
+        for pr in proj_qs:
+            if pr.project_id in seen_proj_ids:
+                continue
+            seen_proj_ids.add(pr.project_id)
+            projects_payload.append({
+                "project_id": pr.project_id,
+                "title": pr.title,
+                "slug": pr.slug,
+                "category": pr.category,
+                "difficulty": pr.difficulty,
+                "short_description": pr.short_description,
+                "cover_image": pr.cover_image,
+                "is_free": pr.is_free,
+                "price": pr.price,
+            })
+
         return JsonResponse({
             "status": True,
             "tree": tree,
+            "modules": modules_payload,
             "videos": linked_videos,
+            "projects": projects_payload,
             "course": {
                 "title": course.title,
                 "slug": course.slug,
@@ -691,6 +1001,9 @@ def cms_navigation_tree_api(request, course_id):
         })
 
     elif request.method == "POST":
+        _, err = _require_admin(request)
+        if err:
+            return err
         body = _json_body(request)
         reorder_list = body.get("pages", [])  # list of { page_id, order, parent_id }
 
@@ -717,17 +1030,25 @@ def cms_navigation_tree_api(request, course_id):
 # MEDIA LIBRARY APIS
 # ==============================================================================
 
-@csrf_exempt
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
 def cms_media_api(request):
     """
     GET: List media items with pagination.
     POST: Upload media item (image/thumbnail) and store on disk/S3.
     """
+    _, err = _require_admin(request)
+    if err:
+        return err
     if request.method == "GET":
         search = request.GET.get("search", "").strip()
         qs = CmsMedia.objects.all().order_by("-created_at")
         if search:
-            qs = qs.filter(title__icontains=search)
+            qs = qs.filter(
+                Q(title__icontains=search)
+                | Q(course__title__icontains=search)
+                | Q(slug__icontains=search)
+            )
 
         data = []
         for m in qs:
@@ -751,20 +1072,17 @@ def cms_media_api(request):
         title = request.POST.get("title", uploaded_file.name).strip()
         alt_text = request.POST.get("alt_text", "").strip()
 
-        # Save locally under media/cms/
-        media_root = Path(settings.MEDIA_ROOT) / "cms"
-        media_root.mkdir(parents=True, exist_ok=True)
-
-        ext = os.path.splitext(uploaded_file.name)[1]
+        ext = os.path.splitext(uploaded_file.name)[1] or ".png"
         unique_name = f"{uuid.uuid4().hex[:12]}{ext}"
-        destination_path = media_root / unique_name
-
-        with open(destination_path, "wb+") as destination:
-            for chunk in uploaded_file.chunks():
-                destination.write(chunk)
-
-        file_url = f"{settings.MEDIA_URL}cms/{unique_name}"
         file_size_kb = int(uploaded_file.size / 1024)
+
+        # Upload to Cloudflare R2 (with local media backup inside upload_st_image)
+        from apis.cdn_utils import upload_st_image
+        _, file_url = upload_st_image(
+            uploaded_file,
+            filename=unique_name,
+            content_type=uploaded_file.content_type or "image/png",
+        )
 
         media_item = CmsMedia.objects.create(
             media_id=str(uuid.uuid4())[:12],
@@ -790,11 +1108,15 @@ def cms_media_api(request):
     return JsonResponse({"status": False, "message": "Method not allowed"}, status=405)
 
 
-@csrf_exempt
+@api_view(["DELETE"])
+@permission_classes([AllowAny])
 def cms_media_delete_api(request, media_id):
     """
     DELETE: Delete media item.
     """
+    _, err = _require_admin(request)
+    if err:
+        return err
     if request.method != "DELETE":
         return JsonResponse({"status": False, "message": "DELETE required"}, status=405)
 
@@ -811,4 +1133,413 @@ def cms_media_delete_api(request, media_id):
         pass
 
     media.delete()
-    return JsonResponse({"status": True, "message": "Media deleted successfully"})
+    return JsonResponse({"status": True, "message": "Media deleted"})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def cms_page_usage_api(request, page_id):
+    """GET: Where This Page Is Used across courses & modules."""
+    _, err = _require_admin(request)
+    if err:
+        return err
+    page = CmsPage.objects.select_related("course").filter(page_id=page_id).first()
+    if not page:
+        return JsonResponse({"status": False, "message": "Page not found"}, status=404)
+
+    mappings = CmsLearningPathItem.objects.select_related("course", "module").filter(cms_page=page).order_by("course__title", "sequence_number")
+    usage = [
+        {
+            "item_id": m.item_id,
+            "course_id": m.course.course_id,
+            "course_title": m.course.title,
+            "course_slug": m.course.slug,
+            "module_id": m.module.module_id if m.module else "",
+            "module_title": m.module.title if m.module else "General",
+            "display_title_override": m.display_title_override,
+            "sequence_number": m.sequence_number,
+            "is_required": m.is_required,
+            "estimated_minutes": m.estimated_minutes,
+        }
+        for m in mappings
+    ]
+    return JsonResponse({
+        "status": True,
+        "page": {"page_id": page.page_id, "title": page.title, "primary_course_id": page.course.course_id, "primary_course_title": page.course.title},
+        "usage": usage,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_page_attach_api(request, page_id):
+    """POST: Attach an existing reusable CmsPage to any Course + Module without duplicating content."""
+    _, err = _require_admin(request)
+    if err:
+        return err
+
+    page = CmsPage.objects.filter(page_id=page_id).first()
+    if not page:
+        return JsonResponse({"status": False, "message": "Page not found"}, status=404)
+
+    body = _json_body(request)
+    course_id = (body.get("course_id") or "").strip()
+    module_id = (body.get("module_id") or "").strip()
+    course = CmsCourse.objects.filter(course_id=course_id).first()
+    if not course:
+        return JsonResponse({"status": False, "message": "Target course not found"}, status=404)
+
+    module = CmsCourseModule.objects.filter(module_id=module_id, course=course).first() if module_id else None
+    with transaction.atomic():
+        if CmsLearningPathItem.objects.filter(course=course, module=module, cms_page=page).exists():
+            return JsonResponse({"status": False, "message": "This page is already attached to that course module."}, status=409)
+        next_seq = int(body.get("sequence_number") or (CmsLearningPathItem.objects.filter(course=course, module=module).count() + 1))
+        item = CmsLearningPathItem.objects.create(
+            course=course,
+            module=module,
+            cms_page=page,
+            display_title_override=(body.get("display_title_override") or "").strip(),
+            custom_description=(body.get("custom_description") or "").strip(),
+            sequence_number=next_seq,
+            is_required=bool(body.get("is_required", True)),
+            estimated_minutes=int(body.get("estimated_minutes") or page.estimated_minutes or 15),
+        )
+        prereq_ids = body.get("prerequisite_item_ids") or []
+        if isinstance(prereq_ids, list) and prereq_ids:
+            prereqs = CmsLearningPathItem.objects.filter(course=course, item_id__in=prereq_ids)
+            item.prerequisites.set(prereqs)
+    return JsonResponse({
+        "status": True,
+        "item": {
+            "item_id": item.item_id,
+            "course_id": course.course_id,
+            "course_title": course.title,
+            "module_id": module.module_id if module else "",
+            "module_title": module.title if module else "General",
+            "sequence_number": item.sequence_number,
+        },
+    })
+
+
+@api_view(["DELETE"])
+@permission_classes([AllowAny])
+def cms_learning_item_delete_api(request, item_id):
+    """DELETE: Detach a CmsPage from a course module without deleting the underlying CmsPage."""
+    _, err = _require_admin(request)
+    if err:
+        return err
+    deleted, _ = CmsLearningPathItem.objects.filter(item_id=item_id).delete()
+    if not deleted:
+        return JsonResponse({"status": False, "message": "Mapping not found"}, status=404)
+    return JsonResponse({"status": True, "detached": True})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def cms_page_versions_api(request, page_id):
+    """GET: List CmsPageVersion snapshots for rollback."""
+    _, err = _require_admin(request)
+    if err:
+        return err
+    page = CmsPage.objects.filter(page_id=page_id).first()
+    if not page:
+        return JsonResponse({"status": False, "message": "Page not found"}, status=404)
+    versions = [
+        {
+            "version_id": v.version_id,
+            "version_number": v.version_number,
+            "title": v.title,
+            "change_note": v.change_note,
+            "created_by": v.created_by,
+            "created_at": v.created_at.isoformat(),
+        }
+        for v in page.versions.all()[:30]
+    ]
+    return JsonResponse({"status": True, "versions": versions})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_page_rollback_api(request, page_id):
+    """POST: Restore a CmsPage to a previous CmsPageVersion."""
+    admin_user, err = _require_admin(request)
+    if err:
+        return err
+    page = CmsPage.objects.filter(page_id=page_id).first()
+    if not page:
+        return JsonResponse({"status": False, "message": "Page not found"}, status=404)
+    body = _json_body(request)
+    ver = CmsPageVersion.objects.filter(page=page, version_id=body.get("version_id", "")).first()
+    if not ver:
+        return JsonResponse({"status": False, "message": "Version not found"}, status=404)
+    page.title = ver.title
+    page.draft_html = ver.draft_html
+    page.draft_css = ver.draft_css
+    page.draft_js = ver.draft_js
+    page.seo_title = ver.seo_title
+    page.seo_description = ver.seo_description
+    page.save()
+    _record_cms_page_version(page, change_note=f"Rolled back to v{ver.version_number}")
+    return JsonResponse({"status": True, "message": f"Restored version v{ver.version_number}."})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_page_duplicate_api(request, page_id):
+    """POST: Explicitly duplicate a CmsPage into a new independent draft page."""
+    admin_user, err = _require_admin(request)
+    if err:
+        return err
+    src = CmsPage.objects.select_related("course").filter(page_id=page_id).first()
+    if not src:
+        return JsonResponse({"status": False, "message": "Source page not found"}, status=404)
+    new_title = f"{src.title} (Copy)"
+    base_slug = slugify(f"{src.slug}-copy") or "page-copy"
+    new_slug = base_slug
+    idx = 1
+    while CmsPage.objects.filter(course=src.course, slug=new_slug).exists():
+        new_slug = f"{base_slug}-{idx}"
+        idx += 1
+    new_url = f"/courses/{src.course.slug}/{new_slug}/"
+    copy_page = CmsPage.objects.create(
+        course=src.course,
+        parent=src.parent,
+        title=new_title,
+        slug=new_slug,
+        url_path=new_url,
+        file_path="",
+        css_path="",
+        page_order=src.page_order + 1,
+        page_type=src.page_type,
+        status="draft",
+        seo_title=src.seo_title,
+        seo_description=src.seo_description,
+        draft_html=src.draft_html,
+        draft_css=src.draft_css,
+        draft_js=src.draft_js,
+        estimated_minutes=src.estimated_minutes,
+        learning_outcomes=src.learning_outcomes,
+        category=src.category,
+    )
+    copy_page.tags.set(src.tags.all())
+    _record_cms_page_version(
+        copy_page,
+        change_note=f"Duplicated from {src.title}",
+        created_by=getattr(admin_user, "email", "") or getattr(admin_user, "username", "admin"),
+    )
+    return JsonResponse({"status": True, "page": {"page_id": copy_page.page_id, "title": copy_page.title, "slug": copy_page.slug}})
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def cms_course_modules_api(request, course_id):
+    """GET/POST: Manage CmsCourseModule sections for a course."""
+    course = CmsCourse.objects.filter(Q(course_id=course_id) | Q(slug=course_id)).first()
+    if not course:
+        return JsonResponse({"status": False, "message": "Course not found"}, status=404)
+    if request.method == "GET":
+        mods = [
+            {
+                "module_id": m.module_id,
+                "title": m.title,
+                "description": m.description,
+                "sequence_number": m.sequence_number,
+                "items_count": m.items_count,
+            }
+            for m in CmsCourseModule.objects.filter(course=course).annotate(items_count=Count("items")).order_by("sequence_number", "id")
+        ]
+        return JsonResponse({"status": True, "modules": mods})
+    if request.method == "POST":
+        _, err = _require_admin(request)
+        if err:
+            return err
+        body = _json_body(request)
+        title = (body.get("title") or "").strip()
+        if not title:
+            return JsonResponse({"status": False, "message": "Module title is required"}, status=400)
+        seq = int(body.get("sequence_number") or (CmsCourseModule.objects.filter(course=course).count() + 1))
+        mod = CmsCourseModule.objects.create(
+            course=course,
+            title=title,
+            description=(body.get("description") or "").strip(),
+            sequence_number=seq,
+        )
+        return JsonResponse({"status": True, "module": {"module_id": mod.module_id, "title": mod.title, "sequence_number": mod.sequence_number}})
+    return JsonResponse({"status": False, "message": "Method not allowed"}, status=405)
+
+
+@api_view(["DELETE"])
+@permission_classes([AllowAny])
+def cms_module_detail_api(request, module_id):
+    _, err = _require_admin(request)
+    if err:
+        return err
+    if request.method == "DELETE":
+        deleted, _ = CmsCourseModule.objects.filter(module_id=module_id).delete()
+        return JsonResponse({"status": bool(deleted), "deleted": bool(deleted)})
+    return JsonResponse({"status": False, "message": "Method not allowed"}, status=405)
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_student_progress_toggle_api(request):
+    """POST: Track independent completion of a CmsPage within a specific Course enrollment."""
+    from .views import _get_authenticated_user
+
+    user = request.user if getattr(request.user, "is_authenticated", False) else _get_authenticated_user(request)
+    if not user:
+        return JsonResponse({"status": False, "message": "Sign in required"}, status=401)
+    body = request.data if isinstance(getattr(request, "data", None), dict) else _json_body(request)
+    course = CmsCourse.objects.filter(Q(course_id=body.get("course_id", "")) | Q(slug=body.get("course_slug", ""))).first()
+    page = CmsPage.objects.filter(page_id=body.get("page_id", "")).first()
+    if not course or not page:
+        return JsonResponse({"status": False, "message": "Course or page not found"}, status=404)
+    prog, created = StudentCmsPageProgress.objects.get_or_create(user=user, course=course, cms_page=page)
+    if not created:
+        prog.is_completed = not prog.is_completed
+        prog.save(update_fields=["is_completed", "updated_at"])
+    return JsonResponse({"status": True, "is_completed": prog.is_completed})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_course_attach_pages_api(request, course_id):
+    """
+    POST: ADD EXISTING CMS PAGES to a course/folder.
+    Creates ONLY CmsLearningPathItem relationships; NEVER creates or duplicates CmsPage records.
+    """
+    _, err = _require_admin(request)
+    if err:
+        return err
+    course = CmsCourse.objects.filter(Q(course_id=course_id) | Q(slug=course_id)).first()
+    if not course:
+        return JsonResponse({"status": False, "message": "Course not found"}, status=404)
+    body = _json_body(request)
+    page_ids = body.get("page_ids") or []
+    if not isinstance(page_ids, list) or not page_ids:
+        return JsonResponse({"status": False, "message": "page_ids list is required"}, status=400)
+
+    module_id = (body.get("module_id") or "").strip()
+    module = CmsCourseModule.objects.filter(module_id=module_id, course=course).first() if module_id else None
+
+    added = []
+    skipped = 0
+    with transaction.atomic():
+        seq_base = CmsLearningPathItem.objects.filter(course=course, module=module).count()
+        for pid in page_ids:
+            page = CmsPage.objects.filter(page_id=str(pid).strip()).first()
+            if not page:
+                continue
+            if CmsLearningPathItem.objects.filter(course=course, module=module, cms_page=page).exists():
+                skipped += 1
+                continue
+            seq_base += 1
+            item = CmsLearningPathItem.objects.create(
+                course=course,
+                module=module,
+                cms_page=page,
+                sequence_number=seq_base,
+                is_required=True,
+                estimated_minutes=page.estimated_minutes or 15,
+            )
+            added.append({"item_id": item.item_id, "page_id": page.page_id, "title": page.title})
+
+    return JsonResponse({"status": True, "added_count": len(added), "skipped_count": skipped, "items": added})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_course_attach_projects_api(request, course_id):
+    """
+    POST: ADD EXISTING MARKETPLACE PROJECTS to a course/folder.
+    Creates ONLY CmsCourseProjectItem relationships; NEVER creates or duplicates MarketplaceProject records.
+    """
+    _, err = _require_admin(request)
+    if err:
+        return err
+    course = CmsCourse.objects.filter(Q(course_id=course_id) | Q(slug=course_id)).first()
+    if not course:
+        return JsonResponse({"status": False, "message": "Course not found"}, status=404)
+    body = _json_body(request)
+    project_ids = body.get("project_ids") or []
+    if not isinstance(project_ids, list) or not project_ids:
+        return JsonResponse({"status": False, "message": "project_ids list is required"}, status=400)
+
+    module_id = (body.get("module_id") or "").strip()
+    module = CmsCourseModule.objects.filter(module_id=module_id, course=course).first() if module_id else None
+
+    from .ecosystem_models import MarketplaceProject
+    added = []
+    skipped = 0
+    with transaction.atomic():
+        seq_base = CmsCourseProjectItem.objects.filter(course=course, module=module).count()
+        for prid in project_ids:
+            proj = MarketplaceProject.objects.filter(project_id=str(prid).strip()).first()
+            if not proj:
+                continue
+            if CmsCourseProjectItem.objects.filter(course=course, module=module, project=proj).exists():
+                skipped += 1
+                continue
+            seq_base += 1
+            item = CmsCourseProjectItem.objects.create(
+                course=course,
+                module=module,
+                project=proj,
+                sequence_number=seq_base,
+            )
+            added.append({"item_id": item.item_id, "project_id": proj.project_id, "title": proj.title})
+
+    return JsonResponse({"status": True, "added_count": len(added), "skipped_count": skipped, "items": added})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_learning_item_move_api(request, item_id):
+    """POST: Move an existing CmsLearningPathItem into another folder (module) or General (module=None)."""
+    _, err = _require_admin(request)
+    if err:
+        return err
+    item = CmsLearningPathItem.objects.select_related("course", "cms_page").filter(item_id=item_id).first()
+    if not item:
+        return JsonResponse({"status": False, "message": "Learning item not found"}, status=404)
+    body = _json_body(request)
+    target_mod_id = (body.get("module_id") or "").strip()
+    target_mod = CmsCourseModule.objects.filter(module_id=target_mod_id, course=item.course).first() if target_mod_id else None
+    if CmsLearningPathItem.objects.filter(course=item.course, module=target_mod, cms_page=item.cms_page).exclude(pk=item.pk).exists():
+        return JsonResponse({"status": False, "message": "Page is already in that folder."}, status=409)
+    item.module = target_mod
+    item.save(update_fields=["module"])
+    return JsonResponse({"status": True, "item_id": item.item_id, "module_id": target_mod.module_id if target_mod else ""})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def cms_project_item_move_api(request, item_id):
+    """POST: Move an existing CmsCourseProjectItem into another folder (module) or General (module=None)."""
+    _, err = _require_admin(request)
+    if err:
+        return err
+    item = CmsCourseProjectItem.objects.select_related("course", "project").filter(item_id=item_id).first()
+    if not item:
+        return JsonResponse({"status": False, "message": "Project item not found"}, status=404)
+    body = _json_body(request)
+    target_mod_id = (body.get("module_id") or "").strip()
+    target_mod = CmsCourseModule.objects.filter(module_id=target_mod_id, course=item.course).first() if target_mod_id else None
+    if CmsCourseProjectItem.objects.filter(course=item.course, module=target_mod, project=item.project).exclude(pk=item.pk).exists():
+        return JsonResponse({"status": False, "message": "Project is already in that folder."}, status=409)
+    item.module = target_mod
+    item.save(update_fields=["module"])
+    return JsonResponse({"status": True, "item_id": item.item_id, "module_id": target_mod.module_id if target_mod else ""})
+
+
+@api_view(["DELETE"])
+@permission_classes([AllowAny])
+def cms_project_item_delete_api(request, item_id):
+    """DELETE: Remove a MarketplaceProject relationship from a course/folder without deleting the original project."""
+    _, err = _require_admin(request)
+    if err:
+        return err
+    deleted, _ = CmsCourseProjectItem.objects.filter(item_id=item_id).delete()
+    if not deleted:
+        return JsonResponse({"status": False, "message": "Project mapping not found"}, status=404)
+    return JsonResponse({"status": True, "removed": True})

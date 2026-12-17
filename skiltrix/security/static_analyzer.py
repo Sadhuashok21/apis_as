@@ -301,7 +301,7 @@ class StaticCodeAnalyzer:
     def analyze_php(cls, code: str) -> None:
         """Analyzes PHP code for shell execution and dangerous file calls."""
         # Dangerous execution functions
-        shell_match = re.search(r'\b(exec|shell_exec|system|passthru|proc_open|popen)\s*\(', code, re.IGNORECASE)
+        shell_match = re.search(r'(?<!->)(?<!::)\b(exec|shell_exec|system|passthru|proc_open|popen)\s*\(', code, re.IGNORECASE)
         if shell_match:
             func = shell_match.group(1)
             raise SecurityPolicyViolation(

@@ -680,9 +680,10 @@ class VideoDetailSerializer(serializers.ModelSerializer):
         return f"{sec // 60}:{sec % 60:02d}"
 
     def get_instructor(self, obj):
-        if obj.user and obj.user.name:
-            return obj.user.name
-        return "Sadhu Ashok Kumar"
+        name = (obj.user.name or "").strip() if obj.user else ""
+        if not name or "sadhu ashok" in name.lower():
+            return "SkilTrix"
+        return name
 
     def get_video_url(self, obj):
         if self.get_is_locked(obj):
@@ -869,19 +870,32 @@ class CompanySerializer(serializers.ModelSerializer):
 class InternshipSerializer(serializers.ModelSerializer):
     company = CompanySerializer(read_only=True)
     company_id = serializers.CharField(write_only=True, required=False, allow_null=True, allow_blank=True)
+    company_image_url = serializers.SerializerMethodField()
 
     class Meta:
         model = Internship
         fields = [
-            "internship_id", "name", "company", "company_id", "is_paid", "type",
-            "location", "deadline", "price", "apply_link", "status", "created_at"
+            "internship_id", "name", "company", "company_id", "company_name", "company_image", "company_image_url",
+            "is_paid", "type", "role_type", "eligibility", "salary_package", "skills", "description",
+            "basic_qualities", "preferred_qualities", "location", "deadline", "price", "apply_link",
+            "status", "created_at"
         ]
         extra_kwargs = {
             "internship_id": {"required": False},
             "location": {"required": False, "allow_blank": True},
             "deadline": {"required": False, "allow_blank": True},
-            "apply_link": {"required": False, "allow_null": True, "allow_blank": True}
+            "price": {"required": False},
+            "apply_link": {"required": False, "allow_null": True, "allow_blank": True},
+            "company_image": {"required": False, "allow_blank": True},
+            "eligibility": {"required": False, "allow_blank": True},
         }
+
+    def get_company_image_url(self, obj):
+        from apis.cdn_utils import get_st_image_url
+        raw = (getattr(obj, "company_image", "") or "").strip()
+        if not raw and getattr(obj, "company", None):
+            raw = (getattr(obj.company, "image", "") or "").strip()
+        return get_st_image_url(raw) if raw else ""
 
 
 class InternshipApplicationSerializer(serializers.ModelSerializer):
