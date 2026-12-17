@@ -88,6 +88,7 @@ urlpatterns = [
     # ==============================================================================
     # SkilTrix Career Learning Roadmaps (Matching Android App Implementation)
     # ==============================================================================
+    path('api/ecosystem/', include('skiltrix.ecosystem_urls')),
     path('api/learning-roadmaps/', roadmap_views.list_career_roadmaps, name="career-roadmaps-list"),
     path('api/learning-roadmaps/sync/', roadmap_views.sync_career_roadmaps_progress, name="career-roadmaps-sync"),
     path('api/learning-roadmaps/<str:roadmap_key>/', roadmap_views.get_career_roadmap_detail, name="career-roadmap-detail"),

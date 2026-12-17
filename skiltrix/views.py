@@ -286,7 +286,7 @@ def videos(request):
             "course_is_paid": course_is_paid,
             "course_price": float(v.course.price or 0) if v.course else 0.0,
             "is_locked": is_locked,
-            "instructor": v.user.name if v.user and v.user.name else "Sadhu Ashok Kumar",
+            "instructor": "SkilTrix" if (not v.user or not v.user.name or "sadhu ashok" in v.user.name.lower()) else v.user.name,
             "created_at": v.created_at.isoformat() if v.created_at else None,
             "video_url": "" if is_locked else get_st_video_url(v.video),
             "image_url": get_st_image_url(v.image),
@@ -378,6 +378,8 @@ class CoursesViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = Courses.objects.filter(status="active").prefetch_related("modules__lessons")
+        if self.request.query_params.get("include_projects", "").lower() not in ("true", "1"):
+            qs = qs.exclude(ecosystem_meta__is_project_course=True)
         type_param = self.request.query_params.get("type")
         paid_param = self.request.query_params.get("paid")
         if type_param:
@@ -423,8 +425,11 @@ class VideosViewSet(viewsets.ModelViewSet):
         instance.refresh_from_db(fields=["views"])
         return Response({"status": "success", "views": instance.views})
 
-    @action(detail=True, methods=["post"], permission_classes=[AllowAny])
+    @action(detail=True, methods=["post"], permission_classes=[IsAuthenticated])
     def like(self, request, video_id=None):
+        user = _get_authenticated_user(request)
+        if not user:
+            return Response({"error": "Sign in required to like videos."}, status=status.HTTP_401_UNAUTHORIZED)
         instance = self.get_object()
         liked = request.data.get("liked", True)
         from django.db.models import F
@@ -485,7 +490,8 @@ class VideosViewSet(viewsets.ModelViewSet):
             )
 
         completed = list(enrollment.completed_videos or [])
-        if instance.video_id not in completed:
+        newly_completed = instance.video_id not in completed
+        if newly_completed:
             completed.append(instance.video_id)
 
         module_lessons = sum(m.lessons.count() for m in course.modules.prefetch_related("lessons").all())
@@ -500,6 +506,9 @@ class VideosViewSet(viewsets.ModelViewSet):
             if not enrollment.completed_at:
                 enrollment.completed_at = timezone.now()
         enrollment.save(update_fields=["completed_videos", "progress_percent", "is_completed", "completed_at"])
+
+        if newly_completed:
+            _record_user_activity_and_xp(user, xp_delta=25, minutes_delta=5)
 
         return Response({
             "status": True,
@@ -821,6 +830,89 @@ class UserProfileViewSet(viewsets.ModelViewSet):
                 profile.user.lastname = parts[1]
             profile.user.save(update_fields=["name", "lastname"])
 
+    @action(detail=True, methods=["get"], url_path="public", permission_classes=[AllowAny])
+    def public_profile(self, request, **kwargs):
+        identifier = (
+            kwargs.get("user__user_id")
+            or kwargs.get("pk")
+            or request.query_params.get("user_id")
+            or ""
+        ).strip()
+        if not identifier:
+            raise Http404("User identifier not provided.")
+
+        user = (
+            AllUsers.objects.filter(user_id=identifier).first()
+            or AllUsers.objects.filter(username__iexact=identifier).first()
+        )
+        if not user:
+            raise Http404(f"User '{identifier}' does not exist.")
+
+        profile_obj, _ = UserProfile.objects.select_related("user").get_or_create(user=user)
+        earned_names = list(
+            UserBadges.objects.filter(user=user).select_related("badge").values_list("badge__name", flat=True)
+        )
+        all_badges = list(
+            Badges.objects.all().values("badge_id", "name", "icon", "description")
+        )
+        enrollments = (
+            CourseEnrollments.objects.filter(user=user)
+            .select_related("course")
+            .order_by("-enrolled_at")
+        )
+        courses_data = []
+        for enr in enrollments:
+            c = enr.course
+            courses_data.append({
+                "course_id": c.course_id,
+                "name": c.name,
+                "description": c.description or "",
+                "progress_percent": enr.progress_percent or 0,
+                "is_completed": bool(enr.is_completed),
+                "enrolled_at": enr.enrolled_at.isoformat() if enr.enrolled_at else None,
+                "completed_at": enr.completed_at.isoformat() if enr.completed_at else None,
+            })
+
+        skills = list(Skills.objects.filter(user=user).values_list("name", flat=True))
+        activities = list(
+            DailyActivity.objects.filter(user=user)
+            .order_by("-date")[:20]
+            .values("date", "problems_solved", "quizzes_completed", "xp_earned", "minutes_spent")
+        )
+        problems_solved = UserProblemStatus.objects.filter(user=user, status="solved").count()
+        quizzes_passed = QuizAttempts.objects.filter(user=user, passed=True).count()
+        discussions_count = Discussions.objects.filter(user=user).count()
+
+        return Response({
+            "profile": {
+                "user": {
+                    "user_id": user.user_id,
+                    "username": user.username,
+                    "name": user.name,
+                    "lastname": user.lastname,
+                    "profile": user.profile,
+                },
+                "bio": profile_obj.bio or "",
+                "avatar_url": profile_obj.avatar_url or "",
+                "banner_url": profile_obj.banner_url or "",
+                "xp": profile_obj.xp or 0,
+                "streak": profile_obj.streak or 0,
+                "earned_badges": earned_names,
+                "created_at": profile_obj.created_at.isoformat() if profile_obj.created_at else None,
+            },
+            "stats": {
+                "courses_enrolled": len(courses_data),
+                "courses_completed": sum(1 for c in courses_data if c["is_completed"]),
+                "problems_solved": problems_solved,
+                "quizzes_passed": quizzes_passed,
+                "discussions_count": discussions_count,
+            },
+            "courses": courses_data,
+            "skills": skills,
+            "badges": all_badges,
+            "activity": activities,
+        })
+
 
 
 class LanguageViewSet(viewsets.ModelViewSet):
@@ -977,12 +1069,13 @@ def submit_code(request):
         problem.save(update_fields=["solved_count"])
     user_status.save()
 
-    # Update profile XP
-    profile_obj = UserProfile.objects.filter(user=user).first()
-    if profile_obj and sub_status == "Accepted":
-        profile_obj.total_xp += problem.points
-        profile_obj.problems_solved += 1
-        profile_obj.save(update_fields=["total_xp", "problems_solved"])
+    # Update profile XP & daily streak
+    _record_user_activity_and_xp(
+        user,
+        xp_delta=problem.points if sub_status == "Accepted" else 0,
+        problems_delta=1 if sub_status == "Accepted" else 0,
+        minutes_delta=5,
+    )
 
     return Response({
         "status": True,
@@ -1304,9 +1397,91 @@ def execute_compiler_code(request):
                 code,
             )
 
-    # 1. Native execution tier (Local Sandbox Worker)
+    # 1. Structured SQL Engine (returns both console output and database table snapshots)
+    if language_key in {"sql", "sqlite", "sqlite3", "mysql", "postgresql"}:
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from .codelab_sql import ProjectDatabaseCatalog, SqlStatementDispatcher
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="skiltrix_sql_") as tmpdir:
+                catalog = ProjectDatabaseCatalog(workspace_dir=Path(tmpdir))
+                # Start with a clean empty database (do not show default seed tables)
+                default_db_path = catalog.get_database_path()
+                if default_db_path.exists():
+                    sqlite3.connect(str(default_db_path)).close()
+                    default_db_path.unlink()
+                    sqlite3.connect(str(default_db_path)).close()
+                dispatcher = SqlStatementDispatcher(catalog)
+                result = dispatcher.execute_script(code, timeout_seconds=10.0)
+
+                if not result.get("status"):
+                    return Response({
+                        "success": False,
+                        "output": f"SQL Syntax / Execution Error:\n{result.get('error', 'Execution failed.')}",
+                        "runtime": "SkilTrix SQL Engine",
+                        "sql_result": None,
+                    })
+
+                output_sections = []
+                for item in result.get("results", []):
+                    if item.get("is_query"):
+                        columns = item.get("columns", [])
+                        rows = item.get("rows", [])
+                        header_row = " | ".join(str(c) for c in columns)
+                        divider = "-" * max(30, len(header_row))
+                        lines = [header_row, divider]
+                        for row in rows:
+                            lines.append(" | ".join("NULL" if val is None else str(val) for val in row))
+                        lines.append(f"({len(rows)} row(s) returned)\n")
+                        output_sections.append("\n".join(lines))
+                    else:
+                        output_sections.append(item.get("message", "Query OK."))
+
+                active_db = result.get("active_database") or catalog.get_active_database_name()
+                tables_meta = catalog.get_database_tables_meta(active_db)
+                db_path = catalog.get_database_path(active_db)
+                tables_snapshot = []
+                if db_path.exists() and tables_meta:
+                    conn = sqlite3.connect(str(db_path))
+                    cur = conn.cursor()
+                    try:
+                        for tbl in tables_meta:
+                            t_name = tbl["name"]
+                            safe_t_name = t_name.replace('"', '""')
+                            cur.execute(f'SELECT * FROM "{safe_t_name}" LIMIT 100;')
+                            t_rows = [list(r) for r in cur.fetchall()]
+                            tables_snapshot.append({
+                                "name": t_name,
+                                "row_count": tbl.get("row_count", len(t_rows)),
+                                "columns": tbl.get("columns", []),
+                                "rows": t_rows,
+                            })
+                    finally:
+                        conn.close()
+
+                return Response({
+                    "success": True,
+                    "output": "\n".join(output_sections).strip() or "Query executed successfully.",
+                    "runtime": "SkilTrix SQL Engine",
+                    "sql_result": {
+                        "active_database": active_db,
+                        "statements": result.get("results", []),
+                        "tables": tables_snapshot,
+                    },
+                })
+        except Exception as exc:
+            return Response({
+                "success": False,
+                "output": f"SQL Execution Error: {str(exc)}",
+                "runtime": "SkilTrix SQL Engine",
+                "sql_result": None,
+            })
+
+    # 1b. Native execution tier (Local Sandbox Worker)
     # Fast, isolated, zero-latency execution for interpreted and locally-supported languages.
-    if language_key in {"python", "py", "python3", "javascript", "js", "node", "nodejs", "typescript", "ts", "php", "sql"}:
+    if language_key in {"python", "py", "python3", "javascript", "js", "node", "nodejs", "typescript", "ts", "php"}:
         try:
             from .execution.worker import execute_code_job
             local_res = execute_code_job(language=language_key, code=code, stdin=stdin)
@@ -1350,6 +1525,7 @@ def execute_compiler_code(request):
         "rust": 108,
         "kotlin": 111,
         "ruby": 72,
+        "swift": 83,
         "sql": 82,
     }
     lang_id = JUDGE0_LANG_MAP.get(language_key)
@@ -1358,18 +1534,29 @@ def execute_compiler_code(request):
             j_resp = requests.post(
                 "https://ce.judge0.com/submissions?wait=true",
                 json={"language_id": lang_id, "source_code": code, "stdin": stdin},
-                timeout=(4, 15),
+                timeout=(5, 30),
             )
             if j_resp.status_code in (200, 201):
                 jdata = j_resp.json()
-                jout = "".join([
-                    str(jdata.get("stdout") or ""),
-                    str(jdata.get("stderr") or ""),
-                    str(jdata.get("compile_output") or ""),
-                    str(jdata.get("message") or "")
-                ]).strip()
                 status_id = jdata.get("status", {}).get("id")
                 is_success = (status_id == 3)
+                raw_out = "\n".join(
+                    part for part in [
+                        str(jdata.get("stdout") or "").strip(),
+                        str(jdata.get("stderr") or "").strip(),
+                        str(jdata.get("compile_output") or "").strip(),
+                        str(jdata.get("message") or "").strip(),
+                    ]
+                    if part
+                )
+                cleaned_lines = [
+                    ln for ln in raw_out.splitlines()
+                    if not re.match(
+                        r"^\s*WARNING:\s*(A restricted method in java\.lang\.System|java\.lang\.System::load|Use --enable-native-access|Restricted methods will be blocked|A terminally deprecated method in sun\.misc\.Unsafe|sun\.misc\.Unsafe::|Please consider reporting this to the maintainers of class com\.intellij\.util\.containers\.Unsafe|com\.intellij\.util\.containers\.Unsafe\b)",
+                        ln,
+                    )
+                ]
+                jout = "\n".join(cleaned_lines).strip()
                 return Response({
                     "success": is_success,
                     "output": jout or ("Program completed with no output." if is_success else "Execution failed."),
@@ -1523,12 +1710,14 @@ def quiz_attempt(request):
     attempt.passed = passed
     attempt.save()
 
-    # Update profile quizzes completed
-    profile_obj = UserProfile.objects.filter(user=user).first()
-    if profile_obj:
-        profile_obj.quizzes_completed += 1
-        profile_obj.total_xp += score
-        profile_obj.save(update_fields=["quizzes_completed", "total_xp"])
+    # Update profile quizzes completed, XP & daily streak
+    earned_quiz_xp = max(10, score) if passed else 5
+    _record_user_activity_and_xp(
+        user,
+        xp_delta=earned_quiz_xp,
+        quizzes_delta=1,
+        minutes_delta=max(1, int(time_taken or 0) // 60),
+    )
 
     return Response({
         "status": True,
@@ -1591,6 +1780,77 @@ def apply_internship(request):
     }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 
+def _compute_streak_from_dates(act_dates: set, today) -> int:
+    from datetime import timedelta
+
+    yesterday = today - timedelta(days=1)
+    calculated_streak = 0
+    check_date = today if today in act_dates else (yesterday if yesterday in act_dates else None)
+    if check_date:
+        while check_date in act_dates:
+            calculated_streak += 1
+            check_date -= timedelta(days=1)
+    return calculated_streak
+
+
+def _record_user_activity_and_xp(
+    user,
+    *,
+    xp_delta: int = 0,
+    problems_delta: int = 0,
+    quizzes_delta: int = 0,
+    minutes_delta: int = 0,
+    daily_checkin_xp: int = 0,
+):
+    """
+    Record today's DailyActivity (local date), increment UserProfile XP & counters,
+    and recompute current_streak dynamically.
+    """
+    if not user:
+        return None, 0
+
+    today = timezone.localdate()
+    act, created = DailyActivity.objects.get_or_create(
+        user=user,
+        date=today,
+        defaults={"activity_id": f"act_{uuid.uuid4().hex[:12]}"},
+    )
+
+    total_xp_gain = max(0, int(xp_delta)) + (max(0, int(daily_checkin_xp)) if created else 0)
+    if total_xp_gain or problems_delta or quizzes_delta or minutes_delta:
+        act.xp_earned = (act.xp_earned or 0) + total_xp_gain
+        act.problems_solved = (act.problems_solved or 0) + max(0, int(problems_delta))
+        act.quizzes_completed = (act.quizzes_completed or 0) + max(0, int(quizzes_delta))
+        act.minutes_spent = (act.minutes_spent or 0) + max(0, int(minutes_delta))
+        act.save(update_fields=["xp_earned", "problems_solved", "quizzes_completed", "minutes_spent"])
+
+    profile_obj, _ = UserProfile.objects.get_or_create(user=user, defaults={"role": "Student"})
+    update_fields = []
+    if total_xp_gain:
+        profile_obj.total_xp = (profile_obj.total_xp or 0) + total_xp_gain
+        update_fields.append("total_xp")
+    if problems_delta:
+        profile_obj.problems_solved = (profile_obj.problems_solved or 0) + max(0, int(problems_delta))
+        update_fields.append("problems_solved")
+    if quizzes_delta:
+        profile_obj.quizzes_completed = (profile_obj.quizzes_completed or 0) + max(0, int(quizzes_delta))
+        update_fields.append("quizzes_completed")
+
+    act_dates = set(DailyActivity.objects.filter(user=user).values_list("date", flat=True))
+    calculated_streak = _compute_streak_from_dates(act_dates, today)
+    if calculated_streak != profile_obj.current_streak:
+        profile_obj.current_streak = calculated_streak
+        update_fields.append("current_streak")
+    if hasattr(profile_obj, "longest_streak") and calculated_streak > (profile_obj.longest_streak or 0):
+        profile_obj.longest_streak = calculated_streak
+        update_fields.append("longest_streak")
+
+    if update_fields:
+        profile_obj.save(update_fields=update_fields)
+
+    return profile_obj, calculated_streak
+
+
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def user_progress(request):
@@ -1605,26 +1865,8 @@ def user_progress(request):
     if not user:
         return Response({"status": False, "message": "User not found"}, status=status.HTTP_404_NOT_FOUND)
 
-    profile_obj = UserProfile.objects.filter(user=user).first()
-    if not profile_obj:
-        profile_obj = UserProfile.objects.create(user=user, role="Student")
-
-    # Dynamically compute streak from DailyActivity records
-    from datetime import timedelta
-    today = timezone.now().date()
-    yesterday = today - timedelta(days=1)
-    act_dates = set(DailyActivity.objects.filter(user=user).values_list("date", flat=True))
-    calculated_streak = 0
-    check_date = today if today in act_dates else (yesterday if yesterday in act_dates else None)
-    if check_date:
-        while check_date in act_dates:
-            calculated_streak += 1
-            check_date -= timedelta(days=1)
-
-    effective_streak = max(calculated_streak, profile_obj.current_streak)
-    if calculated_streak > profile_obj.current_streak:
-        profile_obj.current_streak = calculated_streak
-        profile_obj.save(update_fields=["current_streak"])
+    # Record daily active session & award daily check-in XP (+10 XP once per day)
+    profile_obj, effective_streak = _record_user_activity_and_xp(user, daily_checkin_xp=10)
 
     badges_qs = UserBadges.objects.filter(user=user).select_related("badge")
     solved_count = UserProblemStatus.objects.filter(user=user, solved=True).count()
@@ -1695,6 +1937,8 @@ def enroll_course(request):
             course=course,
             defaults={"enrollment_id": f"enr_{uuid.uuid4().hex[:12]}", "progress_percent": 0, "is_completed": False},
         )
+        if created:
+            _record_user_activity_and_xp(user, xp_delta=50)
         return Response({
             "status": True,
             "requires_payment": False,

@@ -116,6 +116,7 @@ urlpatterns = [
 
     path('api/asai/', include("asai.urls")),
     path('asai/', include("asai.urls")),
+    path('api/ai/', include("skiltrix_ai.urls")),
     path('transport/', include('transporthub.urls')),
 
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

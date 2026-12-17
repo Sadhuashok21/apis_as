@@ -112,14 +112,19 @@ def upload_to_r2(file_obj, key: str, content_type: str = None, bucket: str = Non
     """
     clean_key = key.lstrip('/')
     # 1. Save local media copy for development / offline resilience
+    content = None
     try:
         local_path = os.path.join(settings.MEDIA_ROOT, clean_key)
         os.makedirs(os.path.dirname(local_path), exist_ok=True)
         if hasattr(file_obj, "seek"):
             file_obj.seek(0)
-        content = file_obj.read()
         with open(local_path, "wb") as f:
-            f.write(content)
+            if hasattr(file_obj, "chunks"):
+                for chunk in file_obj.chunks():
+                    f.write(chunk)
+            else:
+                content = file_obj.read()
+                f.write(content)
         if hasattr(file_obj, "seek"):
             file_obj.seek(0)
     except Exception as e:
@@ -129,16 +134,20 @@ def upload_to_r2(file_obj, key: str, content_type: str = None, bucket: str = Non
     try:
         s3 = get_s3_client()
         target_bucket = bucket or R2_BUCKET
+        extra_args = {"ContentType": content_type} if content_type else {}
 
-        kwargs = {
-            "Bucket": target_bucket,
-            "Key": clean_key,
-            "Body": file_obj,
-        }
-        if content_type:
-            kwargs["ContentType"] = content_type
+        if hasattr(file_obj, "seek"):
+            file_obj.seek(0)
 
-        s3.put_object(**kwargs)
+        file_size = getattr(file_obj, "size", None)
+        if file_size is not None and file_size <= 25 * 1024 * 1024:
+            body_bytes = content if content is not None else file_obj.read()
+            kwargs = {"Bucket": target_bucket, "Key": clean_key, "Body": body_bytes}
+            if content_type:
+                kwargs["ContentType"] = content_type
+            s3.put_object(**kwargs)
+        else:
+            s3.upload_fileobj(file_obj, target_bucket, clean_key, ExtraArgs=extra_args or None)
         return f"{CDN_DOMAIN}/{clean_key}"
     except Exception as e:
         print(f"[CDN] R2 upload failed for {clean_key}, using local media URL: {e}")

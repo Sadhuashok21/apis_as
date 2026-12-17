@@ -142,9 +142,18 @@ class Internship(models.Model):
     )
     is_paid = models.BooleanField(default=0)
     type = models.CharField(max_length=12, default='remote')
+    role_type = models.CharField(max_length=24, default='internship')
+    eligibility = models.CharField(max_length=100, blank=True, default="")
+    company_name = models.CharField(max_length=150, blank=True, default="")
+    company_image = models.TextField(blank=True, default="")
+    salary_package = models.CharField(max_length=100, blank=True, default="")
+    skills = models.JSONField(default=list, blank=True)
+    description = models.TextField(blank=True, default="")
+    basic_qualities = models.TextField(blank=True, default="")
+    preferred_qualities = models.TextField(blank=True, default="")
     location = models.CharField(blank=True, max_length=100)
     deadline = models.CharField(blank=True, max_length=50)
-    price = models.FloatField()
+    price = models.FloatField(default=0)
     apply_link = models.TextField(null=True)
     status = models.CharField(max_length=20, default="active")
     created_at = models.DateTimeField(auto_now_add=True)
@@ -437,7 +446,8 @@ class UserProfile(models.Model):
     )
     headline = models.CharField(max_length=255, blank=True, default="Aspiring Software Engineer")
     bio = models.TextField(blank=True, default="Passionate about software development and solving DSA problems.")
-    avatar_url = models.CharField(max_length=500, blank=True, default="")
+    avatar_url = models.TextField(blank=True, default="")
+    banner_url = models.TextField(blank=True, default="")
     github_url = models.URLField(max_length=255, blank=True, null=True)
     linkedin_url = models.URLField(max_length=255, blank=True, null=True)
     portfolio_url = models.URLField(max_length=255, blank=True, null=True)
@@ -2181,4 +2191,16 @@ from .cms_models import (
     CmsPage,
     CmsMedia,
     CmsBuildJob,
+)
+
+# ==============================================================================
+# SKILTRIX LEARNING ECOSYSTEM (TECHNOLOGIES, PATHS, PROJECTS & RECOMMENDATIONS)
+# ==============================================================================
+from .ecosystem_models import (
+    Technology,
+    CourseEcosystemMeta,
+    LearningPath,
+    LearningPathStage,
+    MarketplaceProject,
+    ProjectSubmission,
 )

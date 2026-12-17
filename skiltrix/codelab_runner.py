@@ -1048,16 +1048,112 @@ if __name__ == '__main__':
             })
         elif "java" in lang_lower:
             files.append({
-                "path": "Solution.java",
-                "name": "Solution.java",
+                "path": "Application.java",
+                "name": "Application.java",
                 "is_directory": False,
-                "content": """// SkilTrix CodeLab - Java Workspace
-public class Solution {
+                "content": r"""// SkilTrix CodeLab - Spring Boot Application Workspace
+import java.util.*;
+
+public class Application {
     public static void main(String[] args) {
-        System.out.println("☕ Java Execution Environment Active!");
-        System.out.println("Java Version: " + System.getProperty("java.version"));
+        System.out.println("  .   ____          _            __ _ _");
+        System.out.println(" /\\\\ / ___'_ __ _ _(_)_ __  __ _ \\ \\ \\ \\");
+        System.out.println("( ( )\\___ | '_ | '_| | '_ \\/ _` | \\ \\ \\ \\");
+        System.out.println(" \\\\/  ___)| |_)| | | | | || (_| |  ) ) ) )");
+        System.out.println("  '  |____| .__|_| |_|_| |_\\__, | / / / /");
+        System.out.println(" =========|_|==============|___/=/_/_/_/");
+        System.out.println(" :: Spring Boot (SkilTrix Java " + System.getProperty("java.version") + ") ::");
+        System.out.println();
+
+        CourseService service = new CourseService();
+        ApiController controller = new ApiController(service);
+
+        System.out.println("[GET /api/health]   -> " + controller.health());
+        System.out.println("[GET /api/courses]  -> " + controller.listCourses());
+        System.out.println("[POST /api/courses] -> " + controller.createCourse("Spring Boot Microservices"));
+        System.out.println("[GET /api/courses]  -> " + controller.listCourses());
     }
 }
+"""
+            })
+            files.append({
+                "path": "ApiController.java",
+                "name": "ApiController.java",
+                "is_directory": False,
+                "content": """import java.util.*;
+
+public class ApiController {
+    private final CourseService courseService;
+
+    public ApiController(CourseService courseService) {
+        this.courseService = courseService;
+    }
+
+    // @GetMapping("/api/health")
+    public String health() {
+        return "{\\"status\\": \\"UP\\", \\"service\\": \\"skiltrix-spring-boot\\"}";
+    }
+
+    // @GetMapping("/api/courses")
+    public List<String> listCourses() {
+        return courseService.findAll();
+    }
+
+    // @PostMapping("/api/courses")
+    public String createCourse(String title) {
+        return courseService.save(title);
+    }
+}
+"""
+            })
+            files.append({
+                "path": "CourseService.java",
+                "name": "CourseService.java",
+                "is_directory": False,
+                "content": """import java.util.*;
+
+public class CourseService {
+    private final List<String> store = new ArrayList<>(Arrays.asList(
+        "Java Fundamentals",
+        "Spring Boot & REST APIs"
+    ));
+
+    public List<String> findAll() {
+        return Collections.unmodifiableList(store);
+    }
+
+    public String save(String title) {
+        store.add(title);
+        return "Created course: " + title;
+    }
+}
+"""
+            })
+            files.append({
+                "path": "application.properties",
+                "name": "application.properties",
+                "is_directory": False,
+                "content": """spring.application.name=skiltrix-spring-boot
+server.port=8080
+spring.jpa.hibernate.ddl-auto=update
+"""
+            })
+            files.append({
+                "path": "pom.xml",
+                "name": "pom.xml",
+                "is_directory": False,
+                "content": """<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.skiltrix</groupId>
+  <artifactId>spring-boot-app</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+  </dependencies>
+</project>
 """
             })
         elif "js" in lang_lower or "javascript" in lang_lower:

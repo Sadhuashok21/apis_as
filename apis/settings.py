@@ -89,6 +89,7 @@ INSTALLED_APPS = [
     'cms',
     'asai',
     'transporthub',
+    'skiltrix_ai',
 ]
 
 ASGI_APPLICATION = 'apis.asgi.application'
